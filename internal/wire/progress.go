@@ -4,6 +4,18 @@
 
 package wire
 
+// BodyLength counts bytes still required by a fixed-length HTTP message.
+// Each admitted DATA frame consumes its entire length once.
+type BodyLength uint64
+
+func (r BodyLength) Observe() uint64 { return uint64(r) }
+func (r BodyLength) Step(n uint64) BodyLength {
+	if n > uint64(r) {
+		return r
+	}
+	return r - BodyLength(n)
+}
+
 // Cursor contains the copyable history of one framed offer. Zero Header
 // counts raw stream bytes. Ownership of buffers stays with the caller.
 type Cursor struct{ Offset, Header int }

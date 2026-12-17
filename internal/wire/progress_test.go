@@ -11,6 +11,24 @@ import (
 	"code.hybscloud.com/zh3/internal/wire"
 )
 
+var _ tempo.Residual[wire.BodyLength, uint64, uint64] = wire.BodyLength(0)
+
+func TestBodyLength(t *testing.T) {
+	for _, n := range []uint64{0, 1, 5, 1 << 62, ^uint64(0)} {
+		r := wire.BodyLength(n)
+		// Frame boundaries do not affect the remaining count.
+		for _, first := range []uint64{0, n / 2, n} {
+			left := r.Step(first)
+			if left.Observe() != n-first || left.Step(n-first) != r.Step(n) || r.Step(n).Observe() != 0 {
+				t.Fatal(n, first, left)
+			}
+			if first != 0 && left.Step(n) != left {
+				t.Fatal("excess DATA consumed bytes", n, left)
+			}
+		}
+	}
+}
+
 func TestProgress(t *testing.T) {
 	for split := 0; split <= 7; split++ {
 		for n := 0; n <= 7-split; n++ {

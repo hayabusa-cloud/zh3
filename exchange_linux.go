@@ -47,7 +47,7 @@ func (c *Conn) Request(fields []Field, done Result) (Exchange, error) {
 		return Exchange{}, err
 	}
 	var m message
-	h, code := m.headers(fields, true, false, false)
+	h, code := m.headers(fields, requestFields)
 	if code != 0 {
 		return Exchange{}, code.asError()
 	}
@@ -55,7 +55,7 @@ func (c *Conn) Request(fields []Field, done Result) (Exchange, error) {
 		return Exchange{}, ErrState
 	}
 	mode := c.connectMode(h)
-	if code := m.checkCapsules(h, mode.capsules()); code != 0 {
+	if code := h.checkCapsules(mode.capsules()); code != 0 {
 		return Exchange{}, code.asError()
 	}
 	if mode == wtConnect {
@@ -122,6 +122,21 @@ func (s *stream) requestInfo(method string, mode connectMode, fields []Field) {
 	}
 }
 
+func (s *stream) fieldContext(request bool) fieldContext {
+	switch {
+	case request:
+		return requestFields
+	case s.head:
+		return headResponse
+	case s.connect == noConnect:
+		return responseFields
+	case s.connect == rawConnect && !s.c.config.Server:
+		return receivedRawConnect
+	default:
+		return connectResponse
+	}
+}
+
 func (s *stream) encode(fields []Field, h section, c *Conn) error {
 	if h.size > c.peer.MaxFields {
 		return ErrLimit
@@ -156,11 +171,11 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 		return ErrState
 	}
 	next := s.out
-	h, code := next.headers(fields, !s.c.config.Server, s.head, s.connect != noConnect)
+	h, code := next.headers(fields, s.fieldContext(!s.c.config.Server))
 	if code != 0 {
 		return code.asError()
 	}
-	if code := next.checkCapsules(h, s.connect.capsules()); code != 0 {
+	if code := h.checkCapsules(s.connect.capsules()); code != 0 {
 		return code.asError()
 	}
 	if s.connect == wtConnect && h.status/100 == 2 && !s.c.acceptsProtocol(fields) {
@@ -210,7 +225,7 @@ func (x Exchange) SendWhen(data []byte, allow cove.Req[Exchange], done Result) e
 	return nil
 }
 
-// Finish queues FIN separately. A declared content length must be satisfied.
+// Finish queues FIN after final headers and any required body bytes.
 func (x Exchange) Finish(done Result) error {
 	if err := x.canSend(); err != nil {
 		return err
@@ -297,7 +312,7 @@ func (s *stream) end(err error) {
 		s.releaseSession(err, 0, "")
 		s.cancelConnectReply()
 	}
-	if s.kind != request || s.c.config.Server && (!s.in.final || s.connect == wtPolicyRefused) {
+	if s.kind != request || s.c.config.Server && (!s.in.hasFinalHeaders() || s.connect == wtPolicyRefused) {
 		return
 	}
 	if fn := s.c.config.OnEnd; fn != nil {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"code.hybscloud.com/zh3/internal/qpack"
+	"code.hybscloud.com/zh3/internal/wire"
 )
 
 // Field is a lowercase HTTP field, including pseudo-fields. Incoming
@@ -72,13 +73,37 @@ func (e Code) asError() error {
 
 const fieldLimit = 8192
 
+type messagePhase uint8
+
+const (
+	awaitFinalHeaders messagePhase = iota
+	openBody
+	fixedBody
+	afterTrailers
+)
+
+// Only fixedBody can have bytes outstanding. Bodyless responses start
+// with the same zero count as a completed fixed-length body.
 type message struct {
-	final, trailers, noBody, hasLength bool
-	remaining                          uint64
+	phase     messagePhase
+	remaining wire.BodyLength
 }
 
+func (m message) hasFinalHeaders() bool { return m.phase != awaitFinalHeaders }
+func (m message) complete() bool        { return m.hasFinalHeaders() && m.remaining.Observe() == 0 }
+
+type fieldContext uint8
+
+const (
+	requestFields fieldContext = iota
+	responseFields
+	headResponse
+	connectResponse
+	receivedRawConnect
+)
+
 type section struct {
-	contentType                                       bool
+	hasContentType, hasContentLength                  bool
 	method, path, scheme, authority, protocol, origin string
 	status                                            int
 	size                                              uint64
@@ -109,13 +134,15 @@ func decimal(v string) (uint64, bool) {
 
 // headers operates on a prospective copy. Refusal leaves the current
 // message and the send cursor unchanged.
-func (m *message) headers(fields []Field, request, head, connect bool) (section, Code) {
+func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 	var h section
-	if m.trailers {
+	if m.phase == afterTrailers {
 		return h, FrameUnexpected
 	}
+	request, trailer := ctx == requestFields, m.hasFinalHeaders()
 	var regular, originSeen bool
 	var host string
+	var length uint64
 	for _, f := range fields {
 		k, v := f.Name, f.Value
 		h.size += uint64(len(k)) + uint64(len(v)) + 32
@@ -126,7 +153,7 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 			return h, MessageError
 		}
 		if len(k) > 0 && k[0] == ':' {
-			if regular || m.final || v == "" {
+			if regular || trailer || v == "" {
 				return h, MessageError
 			}
 			var dst *string
@@ -165,7 +192,7 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 		case "connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding":
 			return h, MessageError
 		case "te":
-			if !request || !strings.EqualFold(v, "trailers") {
+			if !request || trailer || !strings.EqualFold(v, "trailers") {
 				return h, MessageError
 			}
 		case "origin":
@@ -179,20 +206,26 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 			}
 			host = v
 		case "content-type":
-			h.contentType = true
+			h.hasContentType = true
 		case "content-length":
+			// RFC 9110 §9.3.6 requires clients to ignore the length
+			// of a successful CONNECT response. The status precedes
+			// all regular fields.
+			if ctx == receivedRawConnect && h.status/100 == 2 {
+				continue
+			}
 			n, ok := decimal(v)
-			if m.final || !ok || m.hasLength && n != m.remaining {
+			if trailer || !ok || h.hasContentLength && n != length {
 				return h, MessageError
 			}
-			m.hasLength, m.remaining = true, n
+			h.hasContentLength, length = true, n
 		}
 	}
-	if m.final {
+	if trailer {
 		if !m.complete() {
 			return h, MessageError
 		}
-		m.trailers = true
+		m.phase = afterTrailers
 		return h, 0
 	}
 	if request {
@@ -203,43 +236,50 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 		if h.status == 0 {
 			return h, MessageError
 		}
-		if m.hasLength && (h.status < 200 || h.status == 204 || connect && h.status/100 == 2) {
+		if h.hasContentLength && (h.status < 200 || h.status == 204 || ctx == connectResponse && h.status/100 == 2) {
 			return h, MessageError
 		}
 		if h.status < 200 {
 			return h, 0
 		}
-		if h.status == 205 && m.remaining != 0 {
+		if h.status == 205 && length != 0 {
 			return h, MessageError
 		}
-		// DATA after a successful CONNECT carries tunnel bytes.
-		m.noBody = head || h.status == 304 || !connect && (h.status == 204 || h.status == 205)
+		// HEAD and 304 can describe a representation without carrying it.
+		if ctx == headResponse || h.status == 304 || ctx == responseFields && (h.status == 204 || h.status == 205) {
+			m.phase = fixedBody
+			return h, 0
+		}
 	}
-	m.final = true
+	if h.hasContentLength {
+		m.phase, m.remaining = fixedBody, wire.BodyLength(length)
+	} else {
+		m.phase = openBody
+	}
 	return h, 0
 }
 
 // RFC 9297 section 3.2 applies to the capsule request and a successful
 // response. An ordinary HTTP rejection can carry a representation.
-func (m message) checkCapsules(h section, enabled bool) Code {
-	if enabled && (h.status == 0 && h.protocol != "" || h.status/100 == 2) &&
-		(m.hasLength || h.contentType || h.status == 204 || h.status == 205 || h.status == 206) {
+func (h *section) checkCapsules(enabled bool) Code {
+	if enabled && (h.protocol != "" || h.status/100 == 2) &&
+		(h.hasContentLength || h.hasContentType || h.status == 204 || h.status == 205 || h.status == 206) {
 		return MessageError
 	}
 	return 0
 }
 
 func (m *message) data(n uint64) Code {
-	if !m.final || m.trailers {
+	switch m.phase {
+	case openBody:
+		return 0
+	case fixedBody:
+		if n > m.remaining.Observe() {
+			return MessageError
+		}
+		m.remaining = m.remaining.Step(n)
+		return 0
+	default:
 		return FrameUnexpected
 	}
-	if m.noBody && n != 0 || m.hasLength && n > m.remaining {
-		return MessageError
-	}
-	if m.hasLength {
-		m.remaining -= n
-	}
-	return 0
 }
-
-func (m message) complete() bool { return m.final && (!m.hasLength || m.noBody || m.remaining == 0) }

@@ -36,15 +36,16 @@ func (s *stream) receive() {
 		case s.kind == association || s.kind == early:
 			s.cancel(Code(wt.Rejected))
 		case err != io.EOF:
-			if s.kind == unknown || s.kind == request && s.c.config.Server && !s.in.final {
+			if s.kind == unknown || s.kind == request && s.c.config.Server && !s.in.hasFinalHeaders() {
 				s.cancel(err)
 			} else {
 				s.end(err)
 			}
+		case !s.frame.Idle():
+			// Frame truncation takes precedence over a partial capsule.
+			s.c.closeWith(FrameError)
 		case !s.capsule.Idle():
 			s.cancel(MessageError)
-		case !s.frame.Idle():
-			s.c.closeWith(FrameError)
 		case s.kind == unknown && s.id.Type() == q.StreamBidi:
 			// No application owns the unused reply direction.
 			if s.c.config.Server {
@@ -52,7 +53,7 @@ func (s *stream) receive() {
 			} else {
 				s.cancel(Code(wt.Rejected))
 			}
-		case s.kind == request && s.c.config.Server && !s.in.final:
+		case s.kind == request && s.c.config.Server && !s.in.hasFinalHeaders():
 			s.cancel(RequestIncomplete)
 		case s.kind == request && !s.in.complete():
 			s.cancel(MessageError)
@@ -308,21 +309,21 @@ func (s *stream) headers(p []byte) Code {
 	}
 	fields := c.fields[:n:n]
 	defer clear(fields)
-	trailer := s.in.final
+	trailer := s.in.hasFinalHeaders()
 	next := s.in
-	h, code := next.headers(fields, c.config.Server, s.head, s.connect != noConnect)
+	h, code := next.headers(fields, s.fieldContext(c.config.Server))
 	if code != 0 {
 		return code
 	}
 	if !trailer && c.config.Server {
-		if code := s.admitRequest(h, next, fields, len(p)); code != 0 {
+		if code := s.admitRequest(h, fields, len(p)); code != 0 {
 			return code
 		}
 		if s.pause == waitSettings || c.cause != nil || s.cause != nil {
 			return 0
 		}
 	} else if s.connect != noConnect && h.status/100 == 2 {
-		if code := next.checkCapsules(h, s.connect.capsules()); code != 0 {
+		if code := h.checkCapsules(s.connect.capsules()); code != 0 {
 			return code
 		}
 		if s.connect == wtConnect {
@@ -354,7 +355,7 @@ func (s *stream) headers(p []byte) Code {
 
 // admitRequest makes the decision at the first complete field section.
 // While SETTINGS is missing only the encoded bytes survive the turn.
-func (s *stream) admitRequest(h section, next message, fields []Field, size int) Code {
+func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 	c := s.c
 	if c.excluded(s.id) {
 		return RequestRejected
@@ -363,7 +364,7 @@ func (s *stream) admitRequest(h section, next message, fields []Field, size int)
 		return MessageError
 	}
 	mode := c.connectMode(h)
-	if code := next.checkCapsules(h, mode.capsules()); code != 0 {
+	if code := h.checkCapsules(mode.capsules()); code != 0 {
 		return code
 	}
 	if mode == wtConnect {

@@ -136,7 +136,14 @@ func TestFieldSections(t *testing.T) {
 				if _, err := c.Request(append(get, zh3.Field{Name: "x", Value: strings.Repeat("a", 8192)}), nil); err != zh3.ExcessiveLoad {
 					t.Fatal(err)
 				}
-				x, e := c.Request(get, finish)
+				te := zh3.Field{Name: "te", Value: "trailers"}
+				x, e := c.Request(append(get, te), func(x zh3.Exchange, _ int, err error) {
+					check(t, err)
+					if err := x.Headers([]zh3.Field{te}, nil); err != zh3.MessageError {
+						t.Fatalf("TE in request trailers gave %v", err)
+					}
+					check(t, x.Finish(nil))
+				})
 				check(t, e)
 				if x.ID() != 0 {
 					t.Fatal(x.ID())
@@ -162,6 +169,9 @@ func TestFieldSections(t *testing.T) {
 						t.Fatal(f)
 					}
 					return
+				}
+				if trailer || field(f, "te") != "trailers" {
+					t.Fatalf("unexpected request section %v", f)
 				}
 				if x.Headers(nil, nil) != zh3.MessageError || x.Finish(nil) != zh3.MessageError || x.Send(nil, nil) != zh3.FrameUnexpected {
 					t.Fatal("unfinished message")
@@ -213,46 +223,81 @@ func TestFieldSections(t *testing.T) {
 	}
 }
 
-func TestResetContent(t *testing.T) {
-	r, b := host(t, zh3.Options{Connections: 2})
-	cfg := credentials(t)
-	var received, ended bool
-	server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
-		fields := []zh3.Field{{Name: ":status", Value: "205"}, {Name: "content-length", Value: "1"}}
-		if e := x.Headers(fields, nil); e != zh3.MessageError {
-			t.Fatal("nonzero length", e)
-		}
-		check(t, x.Headers(fields[:1], func(x zh3.Exchange, _ int, e error) {
-			check(t, e)
-			if e := x.Send([]byte("x"), nil); e != zh3.MessageError {
-				t.Fatal("205 content", e)
+func TestResponseLength(t *testing.T) {
+	head := slices.Clone(get)
+	head[0].Value = "HEAD"
+	tunnel := []zh3.Field{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "peer.test:443"}}
+	for _, tc := range []struct {
+		name           string
+		request        []zh3.Field
+		status, length string
+		forbidden      string // try this length before sending the valid response
+		body           string
+	}{
+		{"open", get, "200", "", "", "x"},
+		{"empty", get, "200", "0", "", ""},
+		{"head", head, "200", "5", "", ""},
+		{"not-modified", get, "304", "5", "", ""},
+		{"no-content", get, "204", "", "0", ""},
+		{"reset-content", get, "205", "", "1", ""},
+		{"tunnel", tunnel, "200", "", "5", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, b := host(t, zh3.Options{Connections: 2})
+			cfg := credentials(t)
+			fields := []zh3.Field{{Name: ":status", Value: tc.status}}
+			if tc.length != "" {
+				fields = append(fields, zh3.Field{Name: "content-length", Value: tc.length})
 			}
-			check(t, x.Finish(nil))
-		}))
-	}})
-	check(t, err)
-	_, err = b.Accept(server)
-	check(t, err)
-	client, err := b.Prepare(zh3.Config{TLS: cfg, OnOpen: func(c *zh3.Conn, e error) {
-		check(t, e)
-		_, e = c.Request(get, finish)
-		check(t, e)
-	}, OnHeaders: func(_ zh3.Exchange, f []zh3.Field, _ bool) {
-		received = field(f, ":status") == "205"
-	}, OnData: func(zh3.Exchange, []byte) int {
-		t.Fatal("unexpected content")
-		return 0
-	}, OnEnd: func(_ zh3.Exchange, e error) {
-		check(t, e)
-		ended = true
-	}})
-	check(t, err)
-	_, err = b.Dial(b.LocalAddr(), client)
-	check(t, err)
-	check(t, r.Start(t.Context()))
-	pump(t, r, func() bool { return ended })
-	if !received {
-		t.Fatal("missing 205 response")
+			server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+				if tc.forbidden != "" {
+					bad := append(fields[:1:1], zh3.Field{Name: "content-length", Value: tc.forbidden})
+					if err := x.Headers(bad, nil); err != zh3.MessageError {
+						t.Fatalf("Content-Length %s gave %v", tc.forbidden, err)
+					}
+				}
+				check(t, x.Headers(fields, func(x zh3.Exchange, _ int, err error) {
+					check(t, err)
+					if tc.body != "" {
+						check(t, x.Send([]byte(tc.body), finish))
+						return
+					}
+					if err := x.Send([]byte("x"), nil); err != zh3.MessageError {
+						t.Fatalf("unexpected DATA result %v", err)
+					}
+					check(t, x.Finish(nil))
+				}))
+			}})
+			check(t, err)
+			_, err = b.Accept(server)
+			check(t, err)
+			var received, ended bool
+			var body string
+			client, err := b.Prepare(zh3.Config{TLS: cfg, OnOpen: func(c *zh3.Conn, err error) {
+				check(t, err)
+				_, err = c.Request(tc.request, finish)
+				check(t, err)
+			}, OnHeaders: func(_ zh3.Exchange, f []zh3.Field, _ bool) {
+				if received || !slices.Equal(f, fields) {
+					t.Fatalf("unexpected fields %v, want %v", f, fields)
+				}
+				received = true
+			}, OnData: func(_ zh3.Exchange, p []byte) int {
+				body += string(p)
+				return len(p)
+			}, OnEnd: func(_ zh3.Exchange, err error) {
+				check(t, err)
+				ended = true
+			}})
+			check(t, err)
+			_, err = b.Dial(b.LocalAddr(), client)
+			check(t, err)
+			check(t, r.Start(t.Context()))
+			pump(t, r, func() bool { return ended })
+			if !received || body != tc.body {
+				t.Fatalf("headers %v, body %q, want %q", received, body, tc.body)
+			}
+		})
 	}
 }
 

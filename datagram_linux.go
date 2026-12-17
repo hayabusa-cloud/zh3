@@ -60,7 +60,7 @@ func (c *Conn) datagramIn(p []byte) {
 	}
 	// A partial request or one waiting for SETTINGS has no method yet.
 	// The datagram can precede both CONNECT and its session decision.
-	if s == nil || s.kind == unknown || s.connect == wtConnect || s.kind == request && c.config.Server && !s.in.final {
+	if s == nil || s.kind == unknown || s.connect == wtConnect || s.kind == request && c.config.Server && !s.in.hasFinalHeaders() {
 		c.incomingDatagram(id, p)
 		return
 	}
