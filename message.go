@@ -56,6 +56,20 @@ const (
 	DecoderStreamError   Code = 0x202
 )
 
+// Return message validation failures as constants so conversion to error
+// doesn't allocate on each refusal. Preserve other codes verbatim.
+func (e Code) asError() error {
+	switch e {
+	case MessageError:
+		return MessageError
+	case FrameUnexpected:
+		return FrameUnexpected
+	case ExcessiveLoad:
+		return ExcessiveLoad
+	}
+	return e
+}
+
 const fieldLimit = 8192
 
 type message struct {

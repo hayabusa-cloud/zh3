@@ -21,6 +21,12 @@ func (h *section) validTarget(host string) bool {
 	if h.protocol != "" && (h.method != "CONNECT" || h.authority == "" || !token(h.protocol, false)) {
 		return false
 	}
+	if h.authority == "" && host == "" {
+		// RFC 8089 section 2 permits file:/path without an authority.
+		// A local path starts with one slash and has no query.
+		rest, ok := strings.CutPrefix(h.path, "/")
+		return ok && strings.EqualFold(h.scheme, "file") && !strings.HasPrefix(rest, "/") && uriPart(rest, ":@/")
+	}
 	if !validScheme(h.scheme) || !validPath(h.method, h.path) {
 		return false
 	}

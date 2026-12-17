@@ -38,6 +38,9 @@ type Result func(x Exchange, n int, err error)
 
 // Request validates and copies a client's initial fields before consuming a
 // stream ID. ErrWouldBlock retains nothing. Use WaitRequest for a wake.
+//
+// Confirm peer support before using a scheme other than https. Only local
+// file URIs such as file:/ready may omit both :authority and Host.
 func (c *Conn) Request(fields []Field, done Result) (Exchange, error) {
 	s, err := c.requestSlot()
 	if err != nil {
@@ -46,14 +49,14 @@ func (c *Conn) Request(fields []Field, done Result) (Exchange, error) {
 	var m message
 	h, code := m.headers(fields, true, false, false)
 	if code != 0 {
-		return Exchange{}, code
+		return Exchange{}, code.asError()
 	}
 	if h.protocol != "" && (!c.config.ExtendedConnect || !c.peer.Connect) {
 		return Exchange{}, ErrState
 	}
 	mode := c.connectMode(h)
 	if code := m.checkCapsules(h, mode.capsules()); code != 0 {
-		return Exchange{}, code
+		return Exchange{}, code.asError()
 	}
 	if mode == wtConnect {
 		if !c.negotiated() || c.parent != nil || h.scheme != "https" || !c.offerProtocols(fields) {
@@ -155,10 +158,10 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 	next := s.out
 	h, code := next.headers(fields, !s.c.config.Server, s.head, s.connect != noConnect)
 	if code != 0 {
-		return code
+		return code.asError()
 	}
 	if code := next.checkCapsules(h, s.connect.capsules()); code != 0 {
-		return code
+		return code.asError()
 	}
 	if s.connect == wtConnect && h.status/100 == 2 && !s.c.acceptsProtocol(fields) {
 		return ErrState
@@ -200,7 +203,7 @@ func (x Exchange) SendWhen(data []byte, allow cove.Req[Exchange], done Result) e
 		return ErrState
 	}
 	if code := s.out.data(uint64(len(data))); code != 0 {
-		return code
+		return code.asError()
 	}
 	s.tx.begin(wire.Data, data, allow, done)
 	s.startWrite()

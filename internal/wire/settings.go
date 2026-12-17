@@ -34,29 +34,45 @@ func (s Settings) Append(dst []byte) []byte {
 	return dst
 }
 
-func ParseSettings(p []byte) (Settings, bool) {
-	var seen [64]uint64
+// SettingsStatus distinguishes an incomplete frame layout from a bad parameter.
+type SettingsStatus uint8
+
+const (
+	SettingsOK SettingsStatus = iota
+	SettingsTruncated
+	SettingsInvalid
+)
+
+// ParseSettings reads a complete SETTINGS payload. No partial settings escape.
+func ParseSettings(p []byte) (Settings, SettingsStatus) {
+	var seen uint64
+	var seenWT bool
 	s := Settings{MaxFields: q.MaxVarint}
-	for i := 0; len(p) > 0; i++ {
+	for len(p) > 0 {
 		id, k := q.ConsumeVarint(p)
 		v, n := q.ConsumeVarint(p[k:])
-		if i == len(seen) || n == 0 || k == 0 {
-			return Settings{}, false
+		if k == 0 || n == 0 {
+			return Settings{}, SettingsTruncated
 		}
-		for _, old := range seen[:i] {
-			if old == id {
-				return Settings{}, false
+		p = p[k+n:]
+
+		// All supported IDs except WebTransport fit in a one-byte varint.
+		// Unknown extensions never consume slots (RFC 9114 section 7.2.4).
+		if id < 64 {
+			bit := uint64(1) << id
+			if seen&bit != 0 {
+				return Settings{}, SettingsInvalid
 			}
+			seen |= bit
 		}
-		seen[i] = id
 		switch id {
 		case 2, 3, 4, 5:
-			return Settings{}, false
+			return Settings{}, SettingsInvalid
 		case 6:
 			s.MaxFields = v
 		case Connect, Datagram, WebTransport:
 			if v > 1 {
-				return Settings{}, false
+				return Settings{}, SettingsInvalid
 			}
 			switch id {
 			case Connect:
@@ -64,12 +80,15 @@ func ParseSettings(p []byte) (Settings, bool) {
 			case Datagram:
 				s.Datagram = v == 1
 			case WebTransport:
+				if seenWT {
+					return Settings{}, SettingsInvalid
+				}
+				seenWT = true
 				s.WebTransport = v == 1
 			}
 		}
-		p = p[k+n:]
 	}
-	return s, true
+	return s, SettingsOK
 }
 
 func SplitDatagram(p []byte) (q.StreamID, []byte, bool) {

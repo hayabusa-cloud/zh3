@@ -84,15 +84,23 @@ func (s *stream) initialPriority(fields []Field) {
 	if !s.c.config.Priorities || s.updated {
 		return
 	}
+	p := wire.DefaultPriority()
 	for _, f := range fields {
-		if f.Name == "priority" {
-			var valid bool
-			s.priority, valid = wire.MergePriority(s.priority, f.Value)
-			if !valid {
-				return
-			}
+		if f.Name != "priority" {
+			continue
+		}
+		// A single empty dictionary leaves the default. Among multiple
+		// lines, the implicit comma makes an empty line a missing member.
+		if f.Value == "" {
+			return
+		}
+		var valid bool
+		p, valid = wire.MergePriority(p, f.Value)
+		if !valid {
+			return
 		}
 	}
+	s.priority = p
 }
 
 // Alternate a preferred write with FIFO service. At least one original

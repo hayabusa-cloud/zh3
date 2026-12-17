@@ -17,6 +17,13 @@ func TestPriorityOrder(t *testing.T) {
 	r, b := host(t, zh3.Options{Connections: 2})
 	cfg := credentials(t)
 	var local, remote zh3.Exchange
+	invalid := [][]string{
+		{"u=7", "i, @", "u=0"},
+		{"", "u=0"},
+		{"u=0", "", "i"},
+		{"u=0", ""},
+	}
+	var ignored int
 	want := zh3.Priority{Urgency: 1, Incremental: true}
 	for _, server := range []bool{true, false} {
 		p, e := b.Prepare(zh3.Config{TLS: cfg, Server: server, Priorities: true,
@@ -25,10 +32,16 @@ func TestPriorityOrder(t *testing.T) {
 				if server {
 					return
 				}
-				invalid, err := c.Request(append(get, zh3.Field{Name: "priority", Value: "u=7"}, zh3.Field{Name: "priority", Value: "i, @"}, zh3.Field{Name: "priority", Value: "u=0"}), finish)
-				check(t, err)
-				if invalid.Priority() != (zh3.Priority{Urgency: 3}) {
-					t.Fatal(invalid.Priority())
+				for _, lines := range invalid {
+					fields := get
+					for _, line := range lines {
+						fields = append(fields, zh3.Field{Name: "priority", Value: line})
+					}
+					x, err := c.Request(fields, finish)
+					check(t, err)
+					if x.Priority() != (zh3.Priority{Urgency: 3}) {
+						t.Fatalf("client priority for %q = %v", lines, x.Priority())
+					}
 				}
 				fields := append(get, zh3.Field{Name: "priority", Value: "u=7"}, zh3.Field{Name: "priority", Value: "i"})
 				x, e := c.Request(fields, finish)
@@ -43,9 +56,14 @@ func TestPriorityOrder(t *testing.T) {
 				}
 			},
 			OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
-				if x.ID() == 4 {
+				if x.ID() == local.ID() {
 					remote = x
+					return
 				}
+				if x.Priority() != (zh3.Priority{Urgency: 3}) {
+					t.Fatalf("server priority on stream %d = %v", x.ID(), x.Priority())
+				}
+				ignored++
 			},
 		})
 		check(t, e)
@@ -57,7 +75,7 @@ func TestPriorityOrder(t *testing.T) {
 		check(t, e)
 	}
 	check(t, r.Start(t.Context()))
-	pump(t, r, func() bool { return remote.Priority() == want })
+	pump(t, r, func() bool { return ignored == len(invalid) && remote.Priority() == want })
 
 	// Once the request is bound, updates must reach the live exchange.
 	later := zh3.Priority{Urgency: 2}

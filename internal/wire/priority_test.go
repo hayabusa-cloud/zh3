@@ -142,7 +142,10 @@ func TestPriorityFields(t *testing.T) {
 		{"u=4, p=\"\n\"", 3, false},
 		{"u=4, p=%\"%x0\"", 3, false},
 		{"u=4, p=%\"%", 3, false},
-		{"", 3, false},
+	}
+	// A standalone empty PRIORITY_UPDATE resets the entire dictionary.
+	if p, ok := wire.ParsePriority(nil); !ok || p != wire.DefaultPriority() {
+		t.Fatal(p, ok)
 	}
 	for _, in := range []string{"u=1, U=2", "i u=4", "u=", "i=!"} {
 		if p, ok := wire.ParsePriority([]byte(in)); ok || p != wire.DefaultPriority() {

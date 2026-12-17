@@ -137,8 +137,11 @@ func (s *stream) controlFrame(p []byte) Code {
 			return IDError
 		}
 	case wire.SettingsFrame:
-		settings, ok := wire.ParseSettings(p)
-		if !ok {
+		settings, status := wire.ParseSettings(p)
+		switch status {
+		case wire.SettingsTruncated:
+			return FrameError
+		case wire.SettingsInvalid:
 			return SettingsError
 		}
 		if settings.Datagram {

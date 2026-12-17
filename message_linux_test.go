@@ -20,7 +20,11 @@ func TestRequestTargets(t *testing.T) {
 		return []zh3.Field{{Name: ":method", Value: method}, {Name: ":scheme", Value: scheme},
 			{Name: ":authority", Value: authority}, {Name: ":path", Value: path}}
 	}
+	local := []zh3.Field{get[0], {Name: ":scheme", Value: "file"}, get[3]}
 	valid := [][]zh3.Field{
+		local,
+		{get[0], {Name: ":scheme", Value: "FiLe"}, {Name: ":path", Value: "/a%3Fb//c"}},
+		request("GET", "file", "peer.test", "/ready"),
 		get,
 		request("OPTIONS", "https", "peer.test", "*"),
 		request("GET", "https", "[::1]:443", "//a/%23?next=/b?x=1&y=%2F"),
@@ -66,6 +70,19 @@ func TestRequestTargets(t *testing.T) {
 	}
 	reject([]zh3.Field{get[0], get[1], get[3], {Name: "host", Value: "name@peer.test"}})
 	reject(append(get, zh3.Field{Name: "host", Value: "peer.test"}, zh3.Field{Name: "host", Value: "peer.test"}))
+	for _, scheme := range []string{"http", "HTTPS", "ftp", "h3+test"} {
+		reject([]zh3.Field{get[0], {Name: ":scheme", Value: scheme}, get[3]})
+	}
+	missing := []zh3.Field{get[0], get[1], get[3]}
+	if n := testing.AllocsPerRun(100, func() { reject(missing) }); n != 0 {
+		t.Fatalf("missing authority allocated %v times per refusal", n)
+	}
+	for _, path := range []string{"ready", "//peer.test/ready", "/ready?x", "/%0G", "/a#b"} {
+		reject([]zh3.Field{get[0], local[1], {Name: ":path", Value: path}})
+	}
+	reject(request("GET", "file", "", "/ready"))
+	reject(append(local, zh3.Field{Name: "host"}))
+	reject([]zh3.Field{{Name: ":method", Value: "CONNECT"}, local[1], get[3], {Name: ":protocol", Value: "chat"}})
 	for i, fields := range valid {
 		x, err := client.Request(fields, finish)
 		check(t, err)

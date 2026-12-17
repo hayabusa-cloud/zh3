@@ -97,7 +97,7 @@ func (s *stream) receive() {
 func (s *stream) reject(code Code) {
 	switch code {
 	case MessageError, RequestRejected, RequestIncomplete:
-		s.cancel(code)
+		s.cancel(code.asError())
 	default:
 		s.c.closeWith(code)
 	}

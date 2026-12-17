@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/zh3/internal/wire"
+	q "code.hybscloud.com/zqic"
 )
 
 func TestFrameSplits(t *testing.T) {
@@ -44,13 +45,40 @@ func TestFrameSplits(t *testing.T) {
 
 func TestSettings(t *testing.T) {
 	s := wire.Settings{Connect: true, Datagram: true, WebTransport: true, MaxFields: 2048}
-	if r, ok := wire.ParseSettings(s.Append(nil)); !ok || s != r {
-		t.Fatal(r)
+	if got, status := wire.ParseSettings(s.Append(nil)); status != wire.SettingsOK || got != s {
+		t.Fatal(got, status)
 	}
-	for _, b := range [][]byte{{8, 1, 8, 0}, {2, 0}, {6, 64}, {0x40}, {8, 2}, {0x33, 4}, {7, 2, 7, 0}, make([]byte, 130)} {
-		if r, ok := wire.ParseSettings(b); ok || r != (wire.Settings{}) {
-			t.Fatal(b, r)
+	for _, b := range [][]byte{{6}, {6, 64}, {0x40}, {8, 1, 0x40}, {8, 1, 0x40, 64, 0x80}} {
+		if got, status := wire.ParseSettings(b); status != wire.SettingsTruncated || got != (wire.Settings{}) {
+			t.Fatalf("%x returned %v, %v", b, got, status)
 		}
+	}
+	wt := append(q.AppendVarint(nil, wire.WebTransport), 0)
+	for _, b := range [][]byte{
+		{8, 1, 8, 0}, {2, 0}, {8, 2}, {0x33, 4}, {7, 2, 7, 0}, make([]byte, 130),
+		{6, 1, 0x40, 6, 2}, // same identifier, different varint lengths
+		append(wt, wt...),
+	} {
+		if got, status := wire.ParseSettings(b); status != wire.SettingsInvalid || got != (wire.Settings{}) {
+			t.Fatalf("%x returned %v, %v", b, got, status)
+		}
+	}
+}
+
+func TestSettingsExtensions(t *testing.T) {
+	// RFC 9114 section 7.2.4.1 reserves these IDs to exercise unknown settings.
+	var p []byte
+	for i := range 65 {
+		p = q.AppendVarint(p, 0x21+31*uint64(i))
+		p = q.AppendVarint(p, uint64(i))
+	}
+	want := wire.Settings{MaxFields: 2048, Datagram: true, WebTransport: true}
+	p = want.Append(p)
+	if got, status := wire.ParseSettings(p); status != wire.SettingsOK || got != want {
+		t.Fatal(got, status)
+	}
+	if got, status := wire.ParseSettings(p[:len(p)-1]); status != wire.SettingsTruncated || got != (wire.Settings{}) {
+		t.Fatal(got, status)
 	}
 }
 
