@@ -23,6 +23,7 @@ go test -run='^$' -bench=. -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=
 | `Frame` | Decode a split frame header and advance through the body. |
 | `Progress/direct` and `Progress/cursor` | Apply the same partial counts and project the body count with direct arithmetic or the framing cursor. |
 | `PriorityFields` | Read urgency and incremental delivery from a value with a quoted extension. |
+| `PriorityWindow` | Apply one early priority update and bind its stream in a window of 16 or 4,096 slots. The delayed case keeps stream 0 pending while later streams advance. |
 | `Protocol` | Match the second WebTransport offer while parsing quoted parameters containing delimiters. |
 | `ProtocolChoices` | Retain optional offers in a reusable buffer and check the server’s selection. |
 | `StaticQPACK` | Encode and decode a request field section into fixed buffers and release the decoded views. |

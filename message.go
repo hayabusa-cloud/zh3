@@ -5,7 +5,6 @@
 package zh3
 
 import (
-	"net"
 	"strings"
 
 	"code.hybscloud.com/zh3/internal/qpack"
@@ -94,16 +93,6 @@ func decimal(v string) (uint64, bool) {
 	return n, v != ""
 }
 
-// Ordinary CONNECT has no default port (RFC 9110 section 9.3.6).
-func connectTarget(authority string) bool {
-	host, port, err := net.SplitHostPort(authority)
-	if err != nil || host == "" || strings.ContainsAny(host, " \t/@?#") {
-		return false
-	}
-	n, ok := decimal(port)
-	return ok && n > 0 && n <= 65535
-}
-
 // headers operates on a prospective copy. Refusal leaves the current
 // message and the send cursor unchanged.
 func (m *message) headers(fields []Field, request, head, connect bool) (section, Code) {
@@ -111,7 +100,7 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 	if m.trailers {
 		return h, FrameUnexpected
 	}
-	var regular, hostSeen, originSeen bool
+	var regular, originSeen bool
 	var host string
 	for _, f := range fields {
 		k, v := f.Name, f.Value
@@ -171,10 +160,10 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 			}
 			originSeen, h.origin = true, v
 		case "host":
-			if hostSeen || v == "" {
+			if host != "" || v == "" {
 				return h, MessageError
 			}
-			hostSeen, host = true, v
+			host = v
 		case "content-type":
 			h.contentType = true
 		case "content-length":
@@ -193,20 +182,8 @@ func (m *message) headers(fields []Field, request, head, connect bool) (section,
 		return h, 0
 	}
 	if request {
-		if !token(h.method, false) || hostSeen && h.authority != "" && !strings.EqualFold(host, h.authority) {
+		if !token(h.method, false) || !h.validTarget(host) {
 			return h, MessageError
-		}
-		if h.method == "CONNECT" && h.protocol == "" {
-			if h.scheme != "" || h.path != "" || !connectTarget(h.authority) {
-				return h, MessageError
-			}
-		} else {
-			if h.path == "" || h.scheme == "" || h.authority == "" && !hostSeen {
-				return h, MessageError
-			}
-			if h.protocol != "" && (h.method != "CONNECT" || h.authority == "" || !token(h.protocol, false)) {
-				return h, MessageError
-			}
 		}
 	} else {
 		if h.status == 0 {

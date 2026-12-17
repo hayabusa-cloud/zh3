@@ -16,7 +16,7 @@ import (
 func TestPriorityOrder(t *testing.T) {
 	r, b := host(t, zh3.Options{Connections: 2})
 	cfg := credentials(t)
-	var remote zh3.Exchange
+	var local, remote zh3.Exchange
 	want := zh3.Priority{Urgency: 1, Incremental: true}
 	for _, server := range []bool{true, false} {
 		p, e := b.Prepare(zh3.Config{TLS: cfg, Server: server, Priorities: true,
@@ -33,6 +33,7 @@ func TestPriorityOrder(t *testing.T) {
 				fields := append(get, zh3.Field{Name: "priority", Value: "u=7"}, zh3.Field{Name: "priority", Value: "i"})
 				x, e := c.Request(fields, finish)
 				check(t, e)
+				local = x
 				if x.Priority() != (zh3.Priority{Urgency: 7, Incremental: true}) || x.SetPriority(zh3.Priority{Urgency: 8}) != zh3.ErrState {
 					t.Fatal(x.Priority())
 				}
@@ -57,6 +58,11 @@ func TestPriorityOrder(t *testing.T) {
 	}
 	check(t, r.Start(t.Context()))
 	pump(t, r, func() bool { return remote.Priority() == want })
+
+	// Once the request is bound, updates must reach the live exchange.
+	later := zh3.Priority{Urgency: 2}
+	check(t, local.SetPriority(later))
+	pump(t, r, func() bool { return remote.Priority() == later })
 }
 
 func TestPriorityFairness(t *testing.T) {

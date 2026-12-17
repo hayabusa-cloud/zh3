@@ -6,11 +6,75 @@ package zh3_test
 
 import (
 	"crypto/tls"
+	"slices"
 	"strings"
 	"testing"
 
 	"code.hybscloud.com/zh3"
 )
+
+func TestRequestTargets(t *testing.T) {
+	r, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	request := func(method, scheme, authority, path string) []zh3.Field {
+		return []zh3.Field{{Name: ":method", Value: method}, {Name: ":scheme", Value: scheme},
+			{Name: ":authority", Value: authority}, {Name: ":path", Value: path}}
+	}
+	valid := [][]zh3.Field{
+		get,
+		request("OPTIONS", "https", "peer.test", "*"),
+		request("GET", "https", "[::1]:443", "//a/%23?next=/b?x=1&y=%2F"),
+		request("GET", "http", "peer.test:", "/a:b@c;d"),
+		request("GET", "h3+test-1.0", "[v1.abc:def]", "/"),
+		request("GET", "ftp", "name@peer.test", "/a%20b"),
+		append(get, zh3.Field{Name: "host", Value: "PEER.test"}),
+		{get[0], get[1], get[3], {Name: "host", Value: "peer.test"}},
+	}
+	received := 0
+	server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, OnHeaders: func(x zh3.Exchange, fields []zh3.Field, _ bool) {
+		if !slices.Equal(fields, valid[x.ID()/4]) {
+			t.Fatalf("stream %d changed target %v", x.ID(), fields)
+		}
+		received++
+		check(t, x.Headers([]zh3.Field{{Name: ":status", Value: "204"}}, finish))
+	}})
+	check(t, err)
+	_, err = b.Accept(server)
+	check(t, err)
+	var client *zh3.Conn
+	p, err := b.Prepare(zh3.Config{TLS: cfg, OnOpen: func(c *zh3.Conn, e error) { check(t, e); client = c }})
+	check(t, err)
+	_, err = b.Dial(b.LocalAddr(), p)
+	check(t, err)
+	check(t, r.Start(t.Context()))
+	pump(t, r, func() bool { return client != nil })
+
+	reject := func(fields []zh3.Field) {
+		t.Helper()
+		if _, err := client.Request(fields, nil); err != zh3.MessageError {
+			t.Fatalf("Request(%v) = %v, want MessageError", fields, err)
+		}
+	}
+	for _, path := range []string{"ready", "*", "?q=1", "/a#b", "/?q=x#y", "/a b", "/%", "/%0G", "/?q=%0"} {
+		reject(request("GET", "https", "peer.test", path))
+	}
+	for _, scheme := range []string{"1abc", "h_ttps", "https:", "h ttp"} {
+		reject(request("GET", scheme, "peer.test", "/"))
+	}
+	for _, authority := range []string{"name@peer.test", ":443", "peer.test/a", "peer.test?x", "peer.test:abc", "a b", "a%xx", "::1", "[xyz]", "[::1]x", "[::1%zone]", "[v1.]", "[vfz.abc]"} {
+		reject(request("GET", "HTTPS", authority, "/"))
+	}
+	reject([]zh3.Field{get[0], get[1], get[3], {Name: "host", Value: "name@peer.test"}})
+	reject(append(get, zh3.Field{Name: "host", Value: "peer.test"}, zh3.Field{Name: "host", Value: "peer.test"}))
+	for i, fields := range valid {
+		x, err := client.Request(fields, finish)
+		check(t, err)
+		if x.ID() != uint64(4*i) {
+			t.Fatalf("request %d got stream %d", i, x.ID())
+		}
+	}
+	pump(t, r, func() bool { return received == len(valid) })
+}
 
 func TestFieldSections(t *testing.T) {
 	r, b := host(t, zh3.Options{Connections: 2})

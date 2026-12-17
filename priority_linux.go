@@ -14,12 +14,6 @@ import (
 // precedence. The default urgency is three.
 type Priority = wire.Priority
 
-type priorityUpdate struct {
-	id    q.StreamID
-	value Priority
-	live  bool
-}
-
 // Priority reports the current request hint. An update supersedes the
 // original request field, even if the update arrived first.
 func (x Exchange) Priority() Priority {
@@ -73,27 +67,15 @@ func (c *Conn) updatePriority(p []byte) Code {
 	if !ok {
 		return 0
 	}
+	// A pending ID has no live stream. Only a miss needs a stream lookup.
+	if c.hints.Update(id, vprio) {
+		return 0
+	}
 	if s := c.find(id); s != nil {
 		if s.kind != unknown && s.kind != request {
 			return IDError
 		}
 		s.priority, s.updated = vprio, true
-		return 0
-	}
-	// A hint consumes no stream credit. If all pending slots are in
-	// use, drop this optional hint without evicting a different request.
-	free := -1
-	for i, u := range c.hints {
-		if u.live && u.id == id {
-			c.hints[i].value = vprio
-			return 0
-		}
-		if !u.live {
-			free = i
-		}
-	}
-	if free >= 0 {
-		c.hints[free] = priorityUpdate{id, vprio, true}
 	}
 	return 0
 }

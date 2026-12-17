@@ -5,10 +5,108 @@
 package wire_test
 
 import (
+	"strconv"
 	"testing"
 
 	"code.hybscloud.com/zh3/internal/wire"
+	q "code.hybscloud.com/zqic"
 )
+
+func TestPriorityWindow(t *testing.T) {
+	var disabled wire.PriorityWindow
+	if disabled.Update(0, wire.Priority{}) {
+		t.Fatal("disabled window accepted a hint")
+	}
+	if p, ok := disabled.Bind(0); ok || p != wire.DefaultPriority() {
+		t.Fatal(p, ok)
+	}
+
+	w := wire.NewPriorityWindow(1)
+	if p, ok := w.Bind(0); ok || p != wire.DefaultPriority() {
+		t.Fatal(p, ok)
+	}
+	want := wire.Priority{Urgency: 1, Incremental: true}
+	for _, id := range []q.StreamID{4, 8} {
+		if w.Update(id-4, wire.Priority{Urgency: 6}) {
+			t.Fatalf("stream %d was already bound", id-4)
+		}
+		w.Update(id, wire.Priority{Urgency: 5})
+		w.Update(id, want)
+		w.Update(id-4, wire.Priority{})
+		if p, ok := w.Bind(id); !ok || p != want {
+			t.Fatalf("stream %d got %v, %v", id, p, ok)
+		}
+	}
+}
+
+func TestPriorityWindowCollisions(t *testing.T) {
+	w := wire.NewPriorityWindow(3)
+	// Leave 0, 12 and 24 pending in the same bucket.
+	for _, id := range []q.StreamID{4, 8, 16, 20} {
+		w.Bind(id)
+	}
+	for _, id := range []q.StreamID{0, 12, 24} {
+		if !w.Update(id, wire.Priority{Urgency: uint8(id / 4)}) {
+			t.Fatalf("missing stream %d", id)
+		}
+	}
+	// Remove the middle entry before either neighbor.
+	for _, id := range []q.StreamID{12, 24, 0} {
+		want := wire.Priority{Urgency: uint8(id / 4)}
+		if p, ok := w.Bind(id); !ok || p != want {
+			t.Fatalf("stream %d got %v, %v", id, p, ok)
+		}
+	}
+}
+
+func TestPriorityWindowReordered(t *testing.T) {
+	w := wire.NewPriorityWindow(2)
+	// Leave 0 pending while the other slot turns over repeatedly.
+	w.Update(0, wire.Priority{})
+	for id := q.StreamID(4); id <= 32; id += 4 {
+		w.Bind(id + 1) // server bidirectional
+		w.Bind(id + 2) // client unidirectional
+		if w.Update(id+4, wire.Priority{}) {
+			t.Fatalf("stream %d is beyond the window", id+4)
+		}
+		if p, ok := w.Bind(id); ok || p != wire.DefaultPriority() {
+			t.Fatalf("stream %d inherited %v", id, p)
+		}
+		w.Update(id, wire.Priority{Urgency: 7})
+	}
+	if p, ok := w.Bind(0); !ok || p != (wire.Priority{}) {
+		t.Fatal(p, ok)
+	}
+}
+
+func BenchmarkPriorityWindow(b *testing.B) {
+	for _, size := range []int{16, 4096} {
+		for _, order := range []string{"ordered", "delayed"} {
+			b.Run(strconv.Itoa(size)+"/"+order, func(b *testing.B) {
+				w := wire.NewPriorityWindow(size)
+				p := wire.Priority{Urgency: 1, Incremental: true}
+				var id q.StreamID
+				if order == "delayed" {
+					w.Update(0, wire.Priority{Urgency: 7})
+					id = 4
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					w.Update(id, p)
+					if got, ok := w.Bind(id); !ok || got != p {
+						b.Fatal(id, got, ok)
+					}
+					id += 4
+				}
+				if order == "delayed" {
+					if got, ok := w.Bind(0); !ok || got.Urgency != 7 {
+						b.Fatal(got, ok)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestPriorityFields(t *testing.T) {
 	cases := []struct {

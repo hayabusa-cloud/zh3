@@ -17,7 +17,7 @@ import (
 type Settings = wire.Settings
 
 type protocol struct {
-	hints []priorityUpdate
+	hints wire.PriorityWindow
 	fifo  bool
 	sessionState
 	children                        int
@@ -116,7 +116,7 @@ func (c *Conn) track(t time.Time) {
 func (c *Conn) setup() {
 	n := c.b.opts.Streams
 	if c.config.Priorities && c.config.Server {
-		c.hints = make([]priorityUpdate, n)
+		c.hints = wire.NewPriorityWindow(n)
 	}
 	slots := 3 + 2*n
 	if w := c.config.WebTransport; w != nil {
@@ -181,16 +181,7 @@ func (s *stream) mark() {
 
 func (s *stream) bind(c *Conn, id q.StreamID, kind kind) error {
 	s.c, s.id, s.kind = c, id, kind
-	s.priority = wire.DefaultPriority()
-	if id.Type() == q.StreamBidi {
-		for i, u := range c.hints {
-			if u.live && u.id == id {
-				s.priority, s.updated = u.value, true
-				c.hints[i] = priorityUpdate{}
-				break
-			}
-		}
-	}
+	s.priority, s.updated = c.hints.Bind(id)
 	r, err := c.f.StreamReader(id)
 	if err != nil {
 		return err

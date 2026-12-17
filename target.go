@@ -1,0 +1,132 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh3
+
+import (
+	"net/netip"
+	"strings"
+)
+
+// Validate the original fields before opening a stream or invoking policy.
+// RFC 9114 section 4.3.1 (erratum 7014) permits repeated leading slashes.
+func (h *section) validTarget(host string) bool {
+	if host != "" && h.authority != "" && (len(host) != len(h.authority) || !strings.EqualFold(host, h.authority)) {
+		return false
+	}
+	if h.method == "CONNECT" && h.protocol == "" {
+		return h.scheme == "" && h.path == "" && validAuthority(h.authority, true)
+	}
+	if h.protocol != "" && (h.method != "CONNECT" || h.authority == "" || !token(h.protocol, false)) {
+		return false
+	}
+	if !validScheme(h.scheme) || !validPath(h.method, h.path) {
+		return false
+	}
+	if h.authority == "" {
+		return validAuthority(host, false)
+	}
+	authority := h.authority
+	if user, rest, found := strings.Cut(authority, "@"); found {
+		if host != "" || strings.EqualFold(h.scheme, "http") || strings.EqualFold(h.scheme, "https") || !uriPart(user, ":") {
+			return false
+		}
+		authority = rest
+	}
+	return validAuthority(authority, false)
+}
+
+func validPath(method, path string) bool {
+	if path == "*" {
+		return method == "OPTIONS"
+	}
+	return strings.HasPrefix(path, "/") && uriPart(path[1:], ":@/?")
+}
+
+func alpha(b byte) bool { return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' }
+
+func hexDigit(b byte) bool {
+	return '0' <= b && b <= '9' || 'a' <= b && b <= 'f' || 'A' <= b && b <= 'F'
+}
+
+func validScheme(s string) bool {
+	if s == "" || !alpha(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		b := s[i]
+		if !alpha(b) && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// RFC 3986 unreserved, sub-delims and percent escapes, plus the delimiters
+// of this component. A query adds '?' to the path alphabet, so one pass
+// validates both without splitting or decoding the target.
+func uriPart(s, extra string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if alpha(b) || '0' <= b && b <= '9' || strings.IndexByte("-._~!$&'()*+,;=", b) >= 0 || strings.IndexByte(extra, b) >= 0 {
+			continue
+		}
+		if b != '%' || i+2 >= len(s) || !hexDigit(s[i+1]) || !hexDigit(s[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func validAuthority(s string, connect bool) bool {
+	var port string
+	if strings.HasPrefix(s, "[") {
+		literal, suffix, ok := strings.Cut(s[1:], "]")
+		if !ok || !ipLiteral(literal) {
+			return false
+		}
+		if suffix != "" {
+			port, ok = strings.CutPrefix(suffix, ":")
+			if !ok {
+				return false
+			}
+		}
+	} else {
+		host, p, _ := strings.Cut(s, ":")
+		if host == "" || !uriPart(host, "") {
+			return false
+		}
+		port = p
+	}
+	// Ordinary CONNECT has no default port (RFC 9110 section 9.3.6).
+	if connect {
+		n, ok := decimal(port)
+		return ok && n > 0 && n <= 65535
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func ipLiteral(s string) bool {
+	if strings.Contains(s, "%") {
+		return false
+	}
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		// IPvFuture has a hexadecimal version and an opaque address.
+		version, addr, _ := strings.Cut(s[1:], ".")
+		for i := range len(version) {
+			if !hexDigit(version[i]) {
+				return false
+			}
+		}
+		return version != "" && addr != "" && uriPart(addr, ":")
+	}
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Is6()
+}

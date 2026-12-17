@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unsafe"
+
+	q "code.hybscloud.com/zqic"
 )
 
 // Only u and i need values. Walk the enclosing Structured Fields grammar
@@ -78,3 +80,80 @@ type Priority struct {
 }
 
 func DefaultPriority() Priority { return Priority{Urgency: 3} }
+
+// PriorityWindow keeps the last update for each client bidirectional stream
+// that can still arrive. The zero value disables priority buffering.
+type PriorityWindow struct {
+	slots []prioritySlot
+	next  q.StreamID
+}
+
+type prioritySlot struct {
+	id    q.StreamID
+	value Priority
+	set   bool
+
+	// A bucket head belongs to the array position. Only the next link
+	// follows the stream ID. Links use one-based indices, with zero for nil.
+	head, next uint16
+}
+
+// NewPriorityWindow uses the server's fixed QUIC stream window. The binding
+// limits n to 4096, so all one-based links fit in uint16.
+func NewPriorityWindow(n int) PriorityWindow {
+	w := PriorityWindow{slots: make([]prioritySlot, n)}
+	for i := range w.slots {
+		w.slots[i] = prioritySlot{id: w.next, value: DefaultPriority(), head: uint16(i + 1)}
+		w.next += 4
+	}
+	return w
+}
+
+func (w *PriorityWindow) bucket(id q.StreamID) *uint16 {
+	return &w.slots[(id>>2)%q.StreamID(len(w.slots))].head
+}
+
+// Delayed IDs can share a bucket with later IDs one or more windows away.
+// Return the link to the matching slot so Bind can unlink it in one pass.
+func (w *PriorityWindow) find(id q.StreamID) *uint16 {
+	if id >= w.next || id&3 != 0 {
+		return nil
+	}
+	for link := w.bucket(id); *link != 0; {
+		s := &w.slots[*link-1]
+		if s.id == id {
+			return link
+		}
+		link = &s.next
+	}
+	return nil
+}
+
+// Update replaces a pending hint. A miss leaves live-stream lookup to the caller.
+func (w *PriorityWindow) Update(id q.StreamID, p Priority) bool {
+	link := w.find(id)
+	if link == nil {
+		return false
+	}
+	s := &w.slots[*link-1]
+	s.value, s.set = p, true
+	return true
+}
+
+// Bind replaces only this ID with the next one QUIC can make available.
+func (w *PriorityWindow) Bind(id q.StreamID) (Priority, bool) {
+	link := w.find(id)
+	if link == nil {
+		return DefaultPriority(), false
+	}
+	i := *link
+	s := &w.slots[i-1]
+	*link = s.next
+	head := w.bucket(w.next)
+	s.id, s.next = w.next, *head
+	*head = i
+	w.next += 4
+	p, set := s.value, s.set
+	s.value, s.set = DefaultPriority(), false
+	return p, set
+}
