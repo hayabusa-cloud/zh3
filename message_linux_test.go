@@ -1,0 +1,227 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh3_test
+
+import (
+	"crypto/tls"
+	"strings"
+	"testing"
+
+	"code.hybscloud.com/zh3"
+)
+
+func TestFieldSections(t *testing.T) {
+	r, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	stage := 0
+	complete := false
+	for _, server := range []bool{true, false} {
+		p, e := b.Prepare(zh3.Config{Server: server, TLS: cfg,
+			OnOpen: func(c *zh3.Conn, e error) {
+				check(t, e)
+				if server {
+					return
+				}
+				for _, target := range []string{"peer.test", "peer.test:", ":443", "peer.test:0", "peer.test:65536", "peer.test:http", "::1:443", "user@peer.test:443"} {
+					fields := []zh3.Field{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: target}}
+					if _, err := c.Request(fields, nil); err != zh3.MessageError {
+						t.Fatalf("CONNECT %q gave %v", target, err)
+					}
+				}
+				for _, fields := range [][]zh3.Field{
+					nil, get[:3], append(get, get[0]), append(get, zh3.Field{Name: "host", Value: "other"}),
+					append(get, zh3.Field{Name: "connection", Value: "keep-alive"}),
+					append(get, zh3.Field{Name: "foo", Value: " leading"}),
+					append(get, zh3.Field{Name: "te", Value: "gzip"}),
+					append(get, zh3.Field{Name: "origin", Value: "https://a"}, zh3.Field{Name: "origin", Value: "https://b"}),
+					append(get, zh3.Field{Name: "host", Value: ""}),
+					append(get, zh3.Field{Name: "x", Value: "bad\nvalue"}),
+					append(get, zh3.Field{Name: "X", Value: "invalid"}),
+					append(get, zh3.Field{Name: "content-length", Value: "18446744073709551616"}),
+					append(get, zh3.Field{Name: "content-length", Value: "x"}),
+					append(get, zh3.Field{Name: "content-length", Value: "1"}, zh3.Field{Name: "content-length", Value: "0"}),
+					append(get, zh3.Field{Name: ":status", Value: "200"}),
+					append(get, zh3.Field{Name: ":protocol", Value: "chat"}),
+					append(get, zh3.Field{Name: ":unknown", Value: "unknown"}),
+					append(get, zh3.Field{Name: "x", Value: "v"}, get[1]),
+					{{Name: ":method", Value: "CONNECT"}, {Name: ":scheme", Value: "https"}},
+				} {
+					if _, err := c.Request(fields, nil); err != zh3.MessageError {
+						t.Fatalf("admission of %v gave %v", fields, err)
+					}
+				}
+				if _, err := c.Request(append(get, zh3.Field{Name: "x", Value: strings.Repeat("a", 8192)}), nil); err != zh3.ExcessiveLoad {
+					t.Fatal(err)
+				}
+				x, e := c.Request(get, finish)
+				check(t, e)
+				if x.ID() != 0 {
+					t.Fatal(x.ID())
+				}
+			},
+			OnHeaders: func(x zh3.Exchange, f []zh3.Field, trailer bool) {
+				if !server {
+					stage++
+					switch stage {
+					case 1:
+						if trailer || field(f, ":status") != "103" {
+							t.Fatal(f)
+						}
+					case 2:
+						if trailer || field(f, ":status") != "200" {
+							t.Fatal(f)
+						}
+					case 3:
+						if !trailer || field(f, "checksum") != "ok" {
+							t.Fatal(f)
+						}
+					default:
+						t.Fatal(f)
+					}
+					return
+				}
+				if x.Headers(nil, nil) != zh3.MessageError || x.Finish(nil) != zh3.MessageError || x.Send(nil, nil) != zh3.FrameUnexpected {
+					t.Fatal("unfinished message")
+				}
+				for _, status := range []string{"", "101", "600", "0", "xyz"} {
+					if e := x.Headers([]zh3.Field{{Name: ":status", Value: status}}, nil); e != zh3.MessageError {
+						t.Errorf("status %q got %v", status, e)
+					}
+				}
+				check(t, x.Headers([]zh3.Field{{Name: ":status", Value: "103"}}, func(x zh3.Exchange, _ int, e error) {
+					check(t, e)
+					check(t, x.Headers(ok, func(x zh3.Exchange, _ int, e error) {
+						check(t, e)
+						if x.Headers(nil, nil) != zh3.MessageError || x.Send([]byte("longer"), nil) != zh3.MessageError || x.Finish(nil) != zh3.MessageError {
+							t.Fatal("content length")
+						}
+						check(t, x.Send([]byte("ready"), func(x zh3.Exchange, _ int, e error) {
+							check(t, e)
+							check(t, x.Headers([]zh3.Field{{Name: "checksum", Value: "ok"}}, func(x zh3.Exchange, _ int, err error) {
+								check(t, err)
+								if x.Headers(nil, nil) != zh3.FrameUnexpected {
+									t.Fatal("second trailer accepted")
+								}
+								check(t, x.Finish(nil))
+							}))
+						}))
+					}))
+				}))
+			},
+			OnEnd: func(_ zh3.Exchange, e error) {
+				check(t, e)
+				if !server {
+					complete = true
+				}
+			},
+		})
+		check(t, e)
+		if server {
+			_, e = b.Accept(p)
+		} else {
+			_, e = b.Dial(b.LocalAddr(), p)
+		}
+		check(t, e)
+	}
+	check(t, r.Start(t.Context()))
+	pump(t, r, func() bool { return complete })
+	if stage != 3 {
+		t.Fatal(stage)
+	}
+}
+
+func TestResetContent(t *testing.T) {
+	r, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	var received, ended bool
+	server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+		fields := []zh3.Field{{Name: ":status", Value: "205"}, {Name: "content-length", Value: "1"}}
+		if e := x.Headers(fields, nil); e != zh3.MessageError {
+			t.Fatal("nonzero length", e)
+		}
+		check(t, x.Headers(fields[:1], func(x zh3.Exchange, _ int, e error) {
+			check(t, e)
+			if e := x.Send([]byte("x"), nil); e != zh3.MessageError {
+				t.Fatal("205 content", e)
+			}
+			check(t, x.Finish(nil))
+		}))
+	}})
+	check(t, err)
+	_, err = b.Accept(server)
+	check(t, err)
+	client, err := b.Prepare(zh3.Config{TLS: cfg, OnOpen: func(c *zh3.Conn, e error) {
+		check(t, e)
+		_, e = c.Request(get, finish)
+		check(t, e)
+	}, OnHeaders: func(_ zh3.Exchange, f []zh3.Field, _ bool) {
+		received = field(f, ":status") == "205"
+	}, OnData: func(zh3.Exchange, []byte) int {
+		t.Fatal("unexpected content")
+		return 0
+	}, OnEnd: func(_ zh3.Exchange, e error) {
+		check(t, e)
+		ended = true
+	}})
+	check(t, err)
+	_, err = b.Dial(b.LocalAddr(), client)
+	check(t, err)
+	check(t, r.Start(t.Context()))
+	pump(t, r, func() bool { return ended })
+	if !received {
+		t.Fatal("missing 205 response")
+	}
+}
+
+func TestShutdown(t *testing.T) {
+	for _, o := range []zh3.Options{{Batch: -1}, {Connections: -1}, {Streams: -1}, {SendBuffer: 7}} {
+		if _, err := zh3.NewBinding(o); err != zh3.ErrLimit {
+			t.Fatal(o, err)
+		}
+	}
+	r, b := host(t, zh3.Options{})
+	if got := zh3.FrameUnexpected.Error(); got != "zh3: HTTP/3 error 0x105" {
+		t.Fatal(got)
+	}
+	if _, err := b.Prepare(zh3.Config{}); err != zh3.ErrState {
+		t.Fatal(err)
+	}
+	cfg := credentials(t)
+	legacy := cfg.Clone()
+	legacy.MaxVersion = tls.VersionTLS12
+	if _, err := b.Prepare(zh3.Config{TLS: legacy}); err == nil {
+		t.Fatal("prepared an opening without TLS 1.3")
+	}
+	p, e := b.Prepare(zh3.Config{TLS: cfg})
+	check(t, e)
+	if _, e = b.Accept(p); e != zh3.ErrState {
+		t.Fatal(e)
+	}
+	check(t, p.Close())
+	if p.Close() != zh3.ErrState {
+		t.Fatal("preparation released twice")
+	}
+	calls := 0
+	p, e = b.Prepare(zh3.Config{TLS: cfg, Server: true, OnOpen: func(_ *zh3.Conn, e error) {
+		if e == nil {
+			t.Fatal("unexpected connection")
+		}
+		calls++
+	}})
+	check(t, e)
+	_, e = b.Accept(p)
+	check(t, e)
+	spare, e := b.Prepare(zh3.Config{TLS: cfg, Server: true})
+	check(t, e)
+	check(t, r.Start(t.Context()))
+	check(t, r.Shutdown())
+	if _, e := b.Accept(spare); e != zh3.ErrClosed {
+		t.Fatal("admission after shutdown", e)
+	}
+	check(t, spare.Close())
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+}

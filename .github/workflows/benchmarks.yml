@@ -1,0 +1,64 @@
+name: Benchmarks
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  benchmarks:
+    name: Linux/${{ matrix.arch }}
+    if: github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-26.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    env:
+      GOMAXPROCS: '1'
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zh3-tests-${{ matrix.arch }}-1.27.x
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: tests
+      - name: Measure HTTP exchanges, framing and QPACK
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(<tests/revision.txt)" = "$SOURCE_SHA"
+          mkdir results
+          cp tests/{revision,go-version,modules}.txt results/
+          { uname -srmo; lscpu; taskset -pc "$$"; } > results/environment.txt
+          for suite in zh3 wire qpack; do
+            binary="tests/normal/$suite.test"
+            chmod u+x "$binary"
+            "$binary" -test.run='^$' -test.bench=. -test.benchmem \
+              -test.benchtime=200ms -test.count=10 -test.cpu=1 -test.timeout=120s \
+              | tee "results/$suite.txt"
+            grep -q '^Benchmark' "results/$suite.txt"
+          done
+          {
+            echo "Ten samples per workload on $SOURCE_SHA"
+            echo '```text'
+            cat results/{zh3,wire,qpack}.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: zh3-benchmarks-${{ matrix.arch }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30

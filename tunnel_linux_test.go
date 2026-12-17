@@ -1,0 +1,136 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh3_test
+
+import (
+	"testing"
+
+	"code.hybscloud.com/zh3"
+	q "code.hybscloud.com/zqic"
+)
+
+func TestTunnel(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	fields := append([]zh3.Field(nil), connect[:5]...)
+	fields[4].Value = "test"
+	var payload string
+	var finished, datagrams, checked int
+	rejectTrailers := func(x zh3.Exchange, _ int, e error) {
+		check(t, e)
+		if err := x.Headers([]zh3.Field{{Name: "x-test", Value: "trailer"}}, nil); err != zh3.ErrState {
+			t.Fatal("tunnel allowed trailers", err)
+		}
+		checked++
+	}
+	for _, server := range []bool{true, false} {
+		p, e := b.Prepare(zh3.Config{TLS: cfg, Server: server, ExtendedConnect: true, Datagrams: true,
+			OnSettings: func(c *zh3.Conn, _ zh3.Settings) {
+				if !server {
+					_, e := c.Request(fields, nil)
+					check(t, e)
+				}
+			},
+			OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+				if server {
+					if _, ok := x.DatagramLimit(); ok || x.Datagram(nil) != zh3.ErrState {
+						t.Fatal("datagram before acceptance")
+					}
+					check(t, x.Headers([]zh3.Field{{Name: ":status", Value: "200"}}, rejectTrailers))
+					return
+				}
+				rejectTrailers(x, 0, nil)
+				check(t, x.Send([]byte{1, 3, 'a'}, func(x zh3.Exchange, _ int, e error) {
+					check(t, e)
+					check(t, x.Send([]byte{'b', 'c', 2, 0}, nil))
+				}))
+				limit, ok := x.DatagramLimit()
+				if !ok || limit < 4 || x.Datagram(make([]byte, limit+1)) != q.ErrDatagramTooLarge {
+					t.Fatal(limit, ok)
+				}
+				check(t, x.Datagram([]byte("ping")))
+			},
+			OnCapsule: func(x zh3.Exchange, kind uint64, fragment []byte, final bool) {
+				if !server || x.ID() != 0 || kind != uint64(finished+1) {
+					t.Fatal(server, x.ID(), kind, finished)
+				}
+				payload += string(fragment)
+				if final {
+					if payload != "abc" || kind == 2 && len(fragment) != 0 {
+						t.Fatal(payload, kind)
+					}
+					finished++
+				}
+			},
+			OnDatagram: func(x zh3.Exchange, p []byte) {
+				if !server || x.ID() != 0 || string(p) != "ping" {
+					t.Fatal(x.ID(), p)
+				}
+				datagrams++
+			},
+		})
+		check(t, e)
+		if server {
+			_, e = b.Accept(p)
+		} else {
+			_, e = b.Dial(b.LocalAddr(), p)
+		}
+		check(t, e)
+	}
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return finished == 2 && datagrams == 1 && checked == 2 })
+}
+
+func TestCancelDuringDatagram(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	var delivered, ended int
+	for _, server := range []bool{true, false} {
+		p, err := b.Prepare(zh3.Config{TLS: cfg, Server: server, Datagrams: true,
+			OnSettings: func(c *zh3.Conn, _ zh3.Settings) {
+				if !server {
+					_, err := c.Request([]zh3.Field{
+						{Name: ":method", Value: "CONNECT"},
+						{Name: ":authority", Value: "peer.test:443"},
+					}, nil)
+					check(t, err)
+				}
+			},
+			OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+				if server {
+					check(t, x.Headers(accept[:1], nil))
+					return
+				}
+				// Both messages can arrive in the same QUIC packet.
+				check(t, x.Datagram([]byte("one")))
+				check(t, x.Datagram([]byte("two")))
+			},
+			OnDatagram: func(x zh3.Exchange, _ []byte) {
+				delivered++
+				x.Cancel()
+			},
+			OnEnd: func(_ zh3.Exchange, err error) {
+				if server {
+					if err != zh3.RequestCancelled {
+						t.Fatal(err)
+					}
+					ended++
+				}
+			},
+		})
+		check(t, err)
+		if server {
+			_, err = b.Accept(p)
+		} else {
+			_, err = b.Dial(b.LocalAddr(), p)
+		}
+		check(t, err)
+	}
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return ended > 0 })
+	if delivered != 1 || ended != 1 {
+		t.Fatal("datagrams", delivered, "ends", ended)
+	}
+}
