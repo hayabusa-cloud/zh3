@@ -117,9 +117,6 @@ func (c *Conn) setup() {
 	n := c.b.opts.Streams
 	if c.config.Server && (c.config.Priorities || c.config.WebTransport != nil) {
 		c.requests = wire.NewRequestWindow(n)
-	} else if c.config.WebTransport != nil {
-		// A client opens its own bidirectional streams in ID order.
-		c.requests = wire.NewRequestWindow(1)
 	}
 	slots := 3 + 2*n
 	if w := c.config.WebTransport; w != nil {
@@ -276,8 +273,11 @@ func (c *Conn) visit() {
 		}
 	}
 	if s.rxDone && s.txDone && !s.queued {
-		if s.kind == request {
+		switch s.kind {
+		case request:
 			c.active--
+		case early:
+			c.earlyStreams--
 		}
 		if s.localChild {
 			c.children--

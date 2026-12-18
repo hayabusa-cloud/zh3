@@ -15,21 +15,56 @@ import (
 	q "code.hybscloud.com/zqic"
 )
 
-// Use QUIC directly so the child can arrive before CONNECT is complete.
 func TestCancelPendingAssociation(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		prefix                  []byte
+		cancel, datagram, admit bool
+	}{
+		{name: "reset", prefix: requestHeaders(t, connect), cancel: true},
+		{name: "GET", prefix: requestHeaders(t, get), admit: true},
+		{name: "GET with datagram", prefix: requestHeaders(t, get), datagram: true},
+		{name: "data stream", prefix: q.AppendVarint(nil, wt.Bidi)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pendingAssociation(t, tc.prefix, tc.cancel, tc.datagram); got != tc.admit {
+				t.Fatalf("request admission = %t, want %t", got, tc.admit)
+			}
+		})
+	}
+}
+
+func requestHeaders(t *testing.T, fields []zh3.Field) []byte {
+	t.Helper()
+	var buf [256]byte
+	n := qpack.Encode(buf[:], fields)
+	if n == 0 {
+		t.Fatal("field section too large")
+	}
+	return append(wire.AppendHeader(nil, wire.Headers, n), buf[:n]...)
+}
+
+// Use QUIC directly so the child can arrive before stream 0 is classified.
+// Return whether the server admitted the request on stream 0.
+func pendingAssociation(t *testing.T, h []byte, cancel, withDatagram bool) bool {
+	t.Helper()
 	peer, err := q.NewService(q.ServiceConfig{EndpointConfig: q.EndpointConfig{Capacity: 1, LocalCIDLength: 8}})
 	check(t, err)
 	rt, b := host(t, zh3.Options{Streams: 3}, peer.Middleware())
 	bindUDP(t, peer.BindFD)
 	cfg := credentials(t)
-	var barrier, reset bool
+	var barrier, admitted, reset, rejected bool
 	server, err := b.Prepare(zh3.Config{
 		Server: true, TLS: cfg, WebTransport: &webtransport.Handler{},
 		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
-			if x.ID() != 8 {
+			switch x.ID() {
+			case 0:
+				admitted = true
+			case 8:
+				barrier = true
+			default:
 				t.Fatal("unexpected request", x.ID())
 			}
-			barrier = true
 		},
 	})
 	check(t, err)
@@ -43,7 +78,16 @@ func TestCancelPendingAssociation(t *testing.T) {
 	client, err := q.PrepareOpening(q.OpeningConfig{
 		Role: q.ClientRole, TLS: cfg, Params: &tp,
 		OnReadable: func(r q.StreamReader) {
-			if r.ID() == 4 {
+			switch r.ID() {
+			case 0:
+				if withDatagram {
+					_, _, err := r.Peek()
+					if err != (q.StreamResetError{Code: uint64(zh3.DatagramError)}) {
+						t.Fatal("request reply", err)
+					}
+					rejected = true
+				}
+			case 4:
 				_, _, err := r.Peek()
 				if err != (q.StreamResetError{Code: wt.Gone}) {
 					t.Fatal("child reply", err)
@@ -67,14 +111,6 @@ func TestCancelPendingAssociation(t *testing.T) {
 	}
 	pump(t, rt, func() bool { _, ok := c.PeerSettings(); return ok })
 
-	headers := func(fields []zh3.Field) []byte {
-		var buf [256]byte
-		n := qpack.Encode(buf[:], fields)
-		if n == 0 {
-			t.Fatal("field section too large")
-		}
-		return append(wire.AppendHeader(nil, wire.Headers, n), buf[:n]...)
-	}
 	open := func(p []byte) (*q.Stream, q.StreamWriter) {
 		stream, err := f.OpenStream()
 		check(t, err)
@@ -84,21 +120,32 @@ func TestCancelPendingAssociation(t *testing.T) {
 		check(t, err)
 		return stream, w
 	}
-	h := headers(connect)
 	_, parent := open(h[:len(h)-1])
+	if withDatagram {
+		check(t, f.QueueDatagram([]byte{0})) // Quarter Stream ID 0, empty payload.
+	}
 	prefix := wt.Prefix(nil, uint64(parent.ID()), false)
 	child, w := open(prefix)
 	check(t, w.RequireReliablePrefix(uint64(len(prefix))))
 	check(t, w.CloseWrite())
 
-	// Let the server process a later GET before canceling the partial request.
-	_, request := open(headers(get))
+	// GET 8 must leave stream 4 waiting for the decision on stream 0.
+	_, request := open(requestHeaders(t, get))
 	check(t, request.CloseWrite())
 	pump(t, rt, func() bool { return barrier })
-	check(t, parent.ResetWrite(uint64(zh3.RequestCancelled)))
-	pump(t, rt, func() bool { return reset })
+	if reset || rejected || admitted {
+		t.Fatal("resolved an incomplete prefix")
+	}
+	if cancel {
+		check(t, parent.ResetWrite(uint64(zh3.RequestCancelled)))
+	} else {
+		_, err = parent.Write(h[len(h)-1:])
+		check(t, err)
+	}
+	pump(t, rt, func() bool { return reset && (!withDatagram || rejected) })
 	if !child.ReliableSizeKnown || child.ReliableSize != 0 || child.FinalSize != 0 {
 		t.Fatalf("want RESET_STREAM_AT on empty reply, got reliable size (%d, %t), final size %d",
 			child.ReliableSize, child.ReliableSizeKnown, child.FinalSize)
 	}
+	return admitted
 }

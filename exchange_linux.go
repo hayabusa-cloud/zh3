@@ -350,7 +350,7 @@ func (s *stream) shutdown(err error) {
 	if s.c.cause == nil {
 		// A reset before admission rules out CONNECT without installing a parent.
 		if s.c.config.WebTransport != nil && s.id&3 == 0 && s.unclassifiedRequest() {
-			s.c.cancelAssociations(s.id)
+			s.c.discardPending(s.id)
 		}
 		if !s.rxDone {
 			_ = s.reader.StopRead(uint64(code))

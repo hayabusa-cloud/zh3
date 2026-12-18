@@ -30,13 +30,14 @@ func (s *stream) boundEarlyWait() {
 }
 
 type sessionState struct {
-	offers     wire.Protocols
-	childWait  [2]uint64
-	parent     *stream
-	early      [2048]byte
-	earlyID    q.StreamID
-	earlyN     int
-	earlyUntil time.Time
+	offers       wire.Protocols
+	childWait    [2]uint64
+	parent       *stream
+	earlyStreams int // slots of kind early, until attachment or retirement
+	early        [2048]byte
+	earlyID      q.StreamID
+	earlyN       int
+	earlyUntil   time.Time
 }
 
 type associationState struct {
@@ -71,11 +72,11 @@ func (c *Conn) sessionFor(id uint64) *stream {
 	return nil
 }
 
-// A stream can precede CONNECT, its headers or the acceptance decision.
-// Once the ID has been bound and retired, no new CONNECT can use it.
+// Only a server can receive an association before the CONNECT stream.
+// A client awaiting a response already owns the request slot.
 func (c *Conn) sessionPending(id q.StreamID, s *stream) bool {
 	if s == nil {
-		return !c.requests.Bound(id)
+		return c.config.Server && !c.requests.Bound(id)
 	}
 	if s.cause != nil || s.stop != nil {
 		return false
@@ -129,15 +130,28 @@ func (c *Conn) acceptsProtocol(fields []Field) bool {
 
 func (s *stream) retireChildren() {
 	s.c.childWait = [2]uint64{}
-	s.c.cancelAssociations(s.id)
+	s.c.takeEarlyDatagram(s.id)
+	s.c.cancelSessionStreams(s.id)
 }
 
-// Early streams and datagrams can precede the CONNECT headers. Only the
-// session that owns the opening waits may withdraw them.
-func (c *Conn) cancelAssociations(id q.StreamID) {
-	if c.earlyID == id {
-		c.earlyUntil = time.Time{}
+func (c *Conn) takeEarlyDatagram(id q.StreamID) bool {
+	if c.earlyID != id || c.earlyUntil.IsZero() {
+		return false
 	}
+	c.earlyUntil = time.Time{}
+	return true
+}
+
+// Once id cannot become a session, release its waits and report whether
+// a datagram needs the request's grant. Other sessions keep their wakes.
+func (c *Conn) discardPending(id q.StreamID) bool {
+	if c.earlyStreams != 0 {
+		c.cancelSessionStreams(id)
+	}
+	return c.takeEarlyDatagram(id)
+}
+
+func (c *Conn) cancelSessionStreams(id q.StreamID) {
 	for i := range c.streams {
 		x := &c.streams[i]
 		if x.c != nil && (x.kind == child || x.kind == early) && x.sessionID == id {
@@ -190,14 +204,15 @@ func (s *stream) publish() {
 	if c.sessionFor(uint64(s.id)) == nil {
 		return
 	}
-	for i := range c.streams {
-		x := &c.streams[i]
-		if x.c != nil && x.kind == early && x.sessionID == s.id {
-			x.resume(waitSession)
+	if c.earlyStreams != 0 {
+		for i := range c.streams {
+			x := &c.streams[i]
+			if x.kind == early && x.sessionID == s.id {
+				x.resume(waitSession)
+			}
 		}
 	}
-	if !c.earlyUntil.IsZero() && c.earlyID == s.id {
-		c.earlyUntil = time.Time{}
+	if c.takeEarlyDatagram(s.id) {
 		if fn := h.OnDatagram; fn != nil {
 			fn(s.session(), c.early[:c.earlyN:c.earlyN])
 		}

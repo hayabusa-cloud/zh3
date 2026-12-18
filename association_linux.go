@@ -112,6 +112,7 @@ func (s *stream) associate(p []byte) (int, Code) {
 	}
 	c := s.c
 	s.kind, s.sessionID = early, q.StreamID(id)
+	c.earlyStreams++
 	if c.excluded(s.sessionID) {
 		s.cancel(Code(wt.Rejected))
 		return n, 0
@@ -145,6 +146,7 @@ func (s *stream) attach() Code {
 		}
 		s.writer, s.hasWriter = w, true
 	}
+	c.earlyStreams--
 	s.kind, s.deadline = child, time.Time{}
 	if fn := c.config.WebTransport.OnStream; fn != nil {
 		fn(session.session(), s.childHandle())

@@ -165,6 +165,9 @@ func (s *stream) parse(p []byte) (int, Code) {
 			if s.hint.Targeted {
 				return n, IDError
 			}
+			if c.config.Server {
+				c.discardPending(s.id)
+			}
 			s.kind = association
 			s.frame = wire.Frame{}
 			return n, 0
@@ -399,6 +402,13 @@ func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 		s.pause = waitConnect
 	}
 	s.requestInfo(&h, mode, fields)
+	if mode != wtConnect && c.config.WebTransport != nil {
+		// A buffered HTTP Datagram now has a known request (RFC 9297 §2).
+		buffered := c.discardPending(s.id)
+		if buffered && !s.datagrams {
+			return DatagramError
+		}
+	}
 	// Publish the floor before a policy or request callback can drain.
 	c.minCut = max(c.minCut, uint64(s.id)+4)
 	if mode == wtConnect {
