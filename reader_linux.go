@@ -36,7 +36,7 @@ func (s *stream) receive() {
 		case s.kind == association || s.kind == early:
 			s.cancel(Code(wt.Rejected))
 		case err != io.EOF:
-			if s.kind == unknown || s.kind == request && s.c.config.Server && !s.in.hasFinalHeaders() {
+			if s.unclassifiedRequest() {
 				s.cancel(err)
 			} else {
 				s.end(err)

@@ -1,0 +1,99 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh3_test
+
+import (
+	"testing"
+
+	"code.hybscloud.com/zh3"
+	"code.hybscloud.com/zh3/internal/qpack"
+	"code.hybscloud.com/zh3/internal/wire"
+	"code.hybscloud.com/zh3/internal/wt"
+	"code.hybscloud.com/zh3/webtransport"
+	q "code.hybscloud.com/zqic"
+)
+
+// Use QUIC directly so the child can arrive before CONNECT is complete.
+func TestCancelPendingAssociation(t *testing.T) {
+	peer, err := q.NewService(q.ServiceConfig{EndpointConfig: q.EndpointConfig{Capacity: 1, LocalCIDLength: 8}})
+	check(t, err)
+	rt, b := host(t, zh3.Options{Streams: 3}, peer.Middleware())
+	bindUDP(t, peer.BindFD)
+	cfg := credentials(t)
+	var barrier, reset bool
+	server, err := b.Prepare(zh3.Config{
+		Server: true, TLS: cfg, WebTransport: &webtransport.Handler{},
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			if x.ID() != 8 {
+				t.Fatal("unexpected request", x.ID())
+			}
+			barrier = true
+		},
+	})
+	check(t, err)
+	c, err := b.Accept(server)
+	check(t, err)
+
+	tp := q.DefaultTransportParams()
+	tp.InitialMaxStreamsUni, tp.InitialMaxData = 3, 65536
+	tp.InitialMaxStreamDataUni, tp.InitialMaxStreamDataBL = 4096, 4096
+	tp.MaxDatagramFrameSize, tp.ReliableResetEnabled = 2048, true
+	client, err := q.PrepareOpening(q.OpeningConfig{
+		Role: q.ClientRole, TLS: cfg, Params: &tp,
+		OnReadable: func(r q.StreamReader) {
+			if r.ID() == 4 {
+				_, _, err := r.Peek()
+				if err != (q.StreamResetError{Code: wt.Gone}) {
+					t.Fatal("child reply", err)
+				}
+				reset = true
+			}
+		},
+	})
+	check(t, err)
+	ref, err := peer.Dial(q.DatagramPath{Local: peer.LocalAddr(), Peer: b.LocalAddr()}, client)
+	check(t, err)
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { f, ok := ref.Flight(); return ok && f.HandshakeConfirmed() })
+	f, _ := ref.Flight()
+	ctrl, err := f.OpenUniStream()
+	check(t, err)
+	p := (zh3.Settings{WebTransport: true, Datagram: true, MaxFields: 8192}).Append(nil)
+	frame := wire.AppendHeader([]byte{0}, wire.SettingsFrame, len(p))
+	if !f.SendStream(ctrl.ID, 0, append(frame, p...), false) {
+		t.Fatal("SETTINGS refused")
+	}
+	pump(t, rt, func() bool { _, ok := c.PeerSettings(); return ok })
+
+	headers := func(fields []zh3.Field) []byte {
+		var buf [256]byte
+		n := qpack.Encode(buf[:], fields)
+		if n == 0 {
+			t.Fatal("field section too large")
+		}
+		return append(wire.AppendHeader(nil, wire.Headers, n), buf[:n]...)
+	}
+	open := func(p []byte) q.StreamWriter {
+		stream, err := f.OpenStream()
+		check(t, err)
+		w, err := f.StreamWriter(stream.ID)
+		check(t, err)
+		_, err = w.Write(p)
+		check(t, err)
+		return w
+	}
+	h := headers(connect)
+	parent := open(h[:len(h)-1])
+	prefix := wt.Prefix(nil, uint64(parent.ID()), false)
+	child := open(prefix)
+	check(t, child.RequireReliablePrefix(uint64(len(prefix))))
+	check(t, child.CloseWrite())
+
+	// Let the server process a later GET before canceling the partial request.
+	check(t, open(headers(get)).CloseWrite())
+	pump(t, rt, func() bool { return barrier })
+	check(t, parent.ResetWrite(uint64(zh3.RequestCancelled)))
+	pump(t, rt, func() bool { return reset })
+}

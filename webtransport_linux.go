@@ -128,14 +128,19 @@ func (c *Conn) acceptsProtocol(fields []Field) bool {
 }
 
 func (s *stream) retireChildren() {
-	c := s.c
-	c.childWait = [2]uint64{}
-	if c.earlyID == s.id {
+	s.c.childWait = [2]uint64{}
+	s.c.cancelAssociations(s.id)
+}
+
+// Early streams and datagrams can precede the CONNECT headers. Only the
+// session that owns the opening waits may withdraw them.
+func (c *Conn) cancelAssociations(id q.StreamID) {
+	if c.earlyID == id {
 		c.earlyUntil = time.Time{}
 	}
 	for i := range c.streams {
 		x := &c.streams[i]
-		if x.c != nil && (x.kind == child || x.kind == early) && x.sessionID == s.id {
+		if x.c != nil && (x.kind == child || x.kind == early) && x.sessionID == id {
 			x.cancel(Code(wt.Gone))
 		}
 	}

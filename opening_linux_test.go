@@ -44,19 +44,24 @@ func credentials(t testing.TB) *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}, RootCAs: roots, ServerName: "peer.test", Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}}
 }
 
-func host(t testing.TB, opts zh3.Options) (*urex.Runtime, *zh3.Binding) {
+func host(t testing.TB, opts zh3.Options, extra ...urex.Middleware) (*urex.Runtime, *zh3.Binding) {
 	b, e := zh3.NewBinding(opts)
 	check(t, e)
 	o := urex.DefaultRuntimeOptions()
 	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
-	rt, e := urex.NewRuntime(b.Middleware()(urex.NoopHandler{}), o)
+	rt, e := urex.NewRuntime(urex.Apply(b.Middleware()(urex.NoopHandler{}), extra...), o)
 	check(t, e)
 	t.Cleanup(func() { check(t, rt.Shutdown()) })
+	bindUDP(t, b.BindFD)
+	return rt, b
+}
+
+func bindUDP(t testing.TB, bind func(int32) error) {
+	t.Helper()
 	fd, e := sock.NewNetUDPSocket(false)
 	check(t, e)
 	check(t, fd.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)))
-	check(t, b.BindFD(fd.FD().Raw()))
-	return rt, b
+	check(t, bind(fd.FD().Raw()))
 }
 
 func pump(t testing.TB, r *urex.Runtime, done func() bool) {
