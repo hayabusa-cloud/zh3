@@ -81,10 +81,11 @@ func (s *stream) resume(reason pauseReason) {
 }
 
 type stream struct {
-	pause    pauseReason
-	priority Priority
-	updated  bool
-	connect  connectMode
+	pause     pauseReason
+	priority  Priority
+	updated   bool
+	connect   connectMode
+	datagrams bool
 	associationState
 	stopRead                error
 	c                       *Conn

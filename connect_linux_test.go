@@ -36,6 +36,12 @@ func TestRefusedConnect(t *testing.T) {
 				}, OnHeaders: func(x zh3.Exchange, f []zh3.Field, _ bool) {
 					if server {
 						x.Resume()
+						for _, status := range []string{"103", "302", "403", "500"} {
+							h := []zh3.Field{{Name: ":status", Value: status}, {Name: "capsule-protocol", Value: "?1"}}
+							if err := x.Headers(h, finish); err != zh3.MessageError {
+								t.Fatalf("Capsule-Protocol on %s returned %v", status, err)
+							}
+						}
 						check(t, x.Headers([]zh3.Field{
 							{Name: ":status", Value: "403"},
 							{Name: "content-type", Value: "text/plain"},

@@ -9,11 +9,11 @@ import (
 	q "code.hybscloud.com/zqic"
 )
 
-// DatagramLimit reports the current maximum payload for a negotiated
+// DatagramLimit reports the maximum payload for a datagram-capable
 // tunnel with an open send direction. WebTransport also requires a live
 // session, so the limit is unavailable by the time OnClose runs.
 func (x Exchange) DatagramLimit() (int, bool) {
-	if !x.live() || !x.s.tunnel || x.s.txDone || x.s.stop != nil {
+	if !x.live() || !x.s.tunnel || !x.s.datagrams || x.s.txDone || x.s.stop != nil {
 		return 0, false
 	}
 	c := x.s.c
@@ -67,7 +67,7 @@ func (c *Conn) datagramIn(p []byte) {
 	if s.kind != request {
 		return
 	}
-	if s.connect == noConnect {
+	if !s.datagrams {
 		s.cancel(DatagramError)
 		return
 	}

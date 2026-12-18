@@ -6,6 +6,7 @@ package zh3
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"code.hybscloud.com/cove"
@@ -76,7 +77,7 @@ func (c *Conn) Request(fields []Field, done Result) (Exchange, error) {
 	}
 	c.active++
 	s.out = m
-	s.requestInfo(h.method, mode, fields)
+	s.requestInfo(&h, mode, fields)
 	s.tx.done = done
 	s.write = true
 	return s.exchange(), nil
@@ -114,11 +115,17 @@ func (m connectMode) discardInput() bool {
 	return m == wtHandlerRefused || m == wtPolicyRefused
 }
 
-func (s *stream) requestInfo(method string, mode connectMode, fields []Field) {
-	s.head, s.connect = method == "HEAD", mode
+func (s *stream) requestInfo(h *section, mode connectMode, fields []Field) {
+	s.head, s.connect = h.method == "HEAD", mode
 	s.initialPriority(fields)
+	// Keep the request's datagram permission (RFC 9297 §2) after
+	// the borrowed :protocol value expires.
 	if mode == wtConnect {
 		s.c.parent = s
+		s.datagrams = true
+	} else if h.protocol != "" && s.c.config.Datagrams {
+		s.datagrams = h.protocol == "connect-udp" || h.protocol == "connect-ip" ||
+			slices.Contains(s.c.config.DatagramProtocols, h.protocol)
 	}
 }
 
@@ -175,6 +182,10 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 	h, code := next.headers(fields, s.fieldContext(!s.c.config.Server))
 	if code != 0 {
 		return code.asError()
+	}
+	// RFC 9297 §3.4 permits this field only on 2xx responses in HTTP/3.
+	if h.hasCapsuleProtocol && h.status/100 != 2 {
+		return MessageError
 	}
 	if code := h.checkCapsules(s.connect.capsules()); code != 0 {
 		return code.asError()

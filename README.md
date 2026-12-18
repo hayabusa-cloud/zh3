@@ -304,6 +304,8 @@ Once `Reset` succeeds, further sends and calls to `Reset` return `zh3.ErrClosed`
 
 HTTP/3 uses static QPACK and limits each decoded field section to 8 KiB. Request priorities are opt-in. You can enable Extended CONNECT and HTTP Datagrams separately or enable both by configuring WebTransport.
 
+Ordinary CONNECT carries stream data only. With HTTP Datagrams enabled, `zh3` recognizes `connect-udp`, `connect-ip` and negotiated WebTransport. List any other Extended CONNECT protocols that support datagrams in `Config.DatagramProtocols`.
+
 WebTransport targets [draft 17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html). Dynamic QPACK, server push, and multiple WebTransport sessions per connection are disabled.
 
 [Caller guide](AGENTS.md) · [Measurements](benchmarks.md) · [MIT](LICENSE)

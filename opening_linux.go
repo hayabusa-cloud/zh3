@@ -7,6 +7,7 @@ package zh3
 import (
 	"context"
 	"crypto/tls"
+	"slices"
 	"time"
 
 	"code.hybscloud.com/zh3/webtransport"
@@ -25,8 +26,14 @@ type Config struct {
 	ExtendedConnect bool
 	// Priorities enables request priority fields, client updates and bounded priority scheduling.
 	Priorities bool
-	// Datagrams enables QUIC and HTTP Datagrams for CONNECT.
+	// Datagrams enables QUIC and HTTP Datagram negotiation. Ordinary
+	// CONNECT carries only stream data.
 	Datagrams bool
+	// DatagramProtocols names additional Extended CONNECT protocols that
+	// define HTTP Datagram semantics. Prepare copies the list. Both
+	// ExtendedConnect and Datagrams must be enabled. The binding already
+	// recognizes connect-udp, connect-ip and negotiated WebTransport.
+	DatagramProtocols []string
 	// OnSettings reports the peer's validated SETTINGS once.
 	OnSettings func(*Conn, Settings)
 	// OnHeaders receives a borrowed field section. The last argument marks trailers.
@@ -82,6 +89,7 @@ func (b *Binding) Prepare(cfg Config) (*Opening, error) {
 		cfg.WebTransport = &h
 		cfg.ExtendedConnect, cfg.Datagrams = true, true
 	}
+	cfg.DatagramProtocols = slices.Clone(cfg.DatagramProtocols)
 	tc := cfg.TLS.Clone()
 	if len(tc.NextProtos) > 0 && (len(tc.NextProtos) != 1 || tc.NextProtos[0] != "h3") {
 		return nil, ErrState

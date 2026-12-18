@@ -304,6 +304,8 @@ CONNECT 成功后，使用传给 `OnSession` 的会话。调用 `Open(false)` �
 
 HTTP/3 使用静态 QPACK，每个字段区解码后的大小上限为 8 KiB。可按需启用扩展 CONNECT、HTTP 数据报和请求优先级。启用 WebTransport 时会同时启用扩展 CONNECT 和 HTTP 数据报。
 
+普通 CONNECT 仅传输流数据。启用 HTTP 数据报后，`zh3` 支持在 `connect-udp`、`connect-ip` 和已协商的 WebTransport 中使用数据报。对于其他支持数据报的扩展 CONNECT 协议，请在 `Config.DatagramProtocols` 中列出协议名称。
+
 WebTransport 以[草案第 17 版](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html)为目标。动态 QPACK、服务器推送和同一连接上的多个 WebTransport 会话均未启用。
 
 [调用指南](AGENTS.md) · [性能测量](benchmarks.md) · [MIT](LICENSE)

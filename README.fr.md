@@ -304,6 +304,8 @@ Une fois `Reset` réussi, tout nouvel envoi ou appel à `Reset` renvoie `zh3.Err
 
 HTTP/3 utilise QPACK statique et limite chaque section de champs décodée à 8 Kio. CONNECT étendu, les datagrammes HTTP et les priorités des requêtes s’activent explicitement. L’activation de WebTransport active aussi CONNECT étendu et les datagrammes HTTP.
 
+Un tunnel CONNECT classique transporte uniquement les données du flux. Lorsque les datagrammes HTTP sont activés, `zh3` reconnaît `connect-udp`, `connect-ip` et WebTransport après négociation. Indiquez dans `Config.DatagramProtocols` les autres protocoles CONNECT étendu qui prennent en charge les datagrammes.
+
 WebTransport cible le [brouillon 17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html). QPACK dynamique, le push serveur et la prise en charge de plusieurs sessions WebTransport par connexion sont désactivés.
 
 [Guide d’utilisation](AGENTS.md) · [Mesures](benchmarks.md) · [MIT](LICENSE)

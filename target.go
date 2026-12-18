@@ -4,10 +4,7 @@
 
 package zh3
 
-import (
-	"net/netip"
-	"strings"
-)
+import "strings"
 
 // Validate the original fields before opening a stream or invoking policy.
 // RFC 9114 section 4.3.1 (erratum 7014) permits repeated leading slashes.
@@ -120,19 +117,66 @@ func validAuthority(s string, connect bool) bool {
 }
 
 func ipLiteral(s string) bool {
-	if strings.Contains(s, "%") {
-		return false
-	}
 	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
 		// IPvFuture has a hexadecimal version and an opaque address.
 		version, addr, _ := strings.Cut(s[1:], ".")
-		for i := range len(version) {
-			if !hexDigit(version[i]) {
+		return hexDigits(version) && addr != "" && !strings.Contains(addr, "%") && uriPart(addr, ":")
+	}
+
+	// RFC 3986 §3.2.2. Count 16-bit words without constructing an
+	// address or allocating a parse error. A single :: elides at least one.
+	s, compressed := strings.CutPrefix(s, "::")
+	words := 0
+	for s != "" {
+		group, rest, more := strings.Cut(s, ":")
+		if !more && strings.Contains(group, ".") {
+			if !ipv4Tail(group) {
 				return false
 			}
+			words += 2
+			break
 		}
-		return version != "" && addr != "" && uriPart(addr, ":")
+		if len(group) > 4 || !hexDigits(group) {
+			return false
+		}
+		words++
+		if !more {
+			break
+		}
+		if rest == "" || words == 8 {
+			return false
+		}
+		if rest[0] == ':' {
+			if compressed {
+				return false
+			}
+			compressed = true
+			rest = rest[1:]
+		}
+		s = rest
 	}
-	ip, err := netip.ParseAddr(s)
-	return err == nil && ip.Is6()
+	return compressed && words < 8 || !compressed && words == 8
+}
+
+func hexDigits(s string) bool {
+	for i := range len(s) {
+		if !hexDigit(s[i]) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func ipv4Tail(s string) bool {
+	for i := range 4 {
+		part, rest, more := strings.Cut(s, ".")
+		if more != (i < 3) || len(part) > 3 || len(part) > 1 && part[0] == '0' {
+			return false
+		}
+		if n, ok := decimal(part); !ok || n > 255 {
+			return false
+		}
+		s = rest
+	}
+	return true
 }

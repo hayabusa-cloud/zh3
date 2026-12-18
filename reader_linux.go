@@ -388,7 +388,7 @@ func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 		}
 		s.pause = waitConnect
 	}
-	s.requestInfo(h.method, mode, fields)
+	s.requestInfo(&h, mode, fields)
 	// Publish the floor before a policy or request callback can drain.
 	c.minCut = max(c.minCut, uint64(s.id)+4)
 	if mode == wtConnect {

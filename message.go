@@ -104,10 +104,10 @@ const (
 )
 
 type section struct {
-	hasContentType, hasContentLength                  bool
-	method, path, scheme, authority, protocol, origin string
-	status                                            int
-	size                                              uint64
+	hasContentType, hasContentLength, hasCapsuleProtocol bool
+	method, path, scheme, authority, protocol, origin    string
+	status                                               int
+	size                                                 uint64
 }
 
 func token(v string, lower bool) bool {
@@ -239,6 +239,8 @@ func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 				return h, MessageError
 			}
 			host = v
+		case "capsule-protocol":
+			h.hasCapsuleProtocol = true
 		case "content-type":
 			h.hasContentType = true
 		case "content-length":

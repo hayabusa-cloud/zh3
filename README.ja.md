@@ -304,6 +304,8 @@ CONNECT が成功したら、`OnSession` に渡されたセッションを使い
 
 HTTP/3 は静的 QPACK を使用し、デコード後のフィールドセクションのサイズをそれぞれ 8 KiB に制限します。拡張 CONNECT、HTTP データグラム、リクエストの優先度は明示的に有効にします。WebTransport を有効にすると、拡張 CONNECT と HTTP データグラムも有効になります。
 
+通常の CONNECT ではストリームデータのみを転送します。HTTP データグラムを有効にすると、`zh3` は `connect-udp`、`connect-ip`、ネゴシエーション済みの WebTransport を認識します。データグラムに対応する他の拡張 CONNECT プロトコルは `Config.DatagramProtocols` に指定してください。
+
 WebTransport は[ドラフト 17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) を対象とします。動的 QPACK、サーバープッシュ、1 接続での複数の WebTransport セッションは無効です。
 
 [利用ガイド](AGENTS.md) · [計測方法](benchmarks.md) · [MIT](LICENSE)
