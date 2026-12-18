@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  public:
   workflow_dispatch:
 
 permissions:
@@ -35,16 +36,39 @@ jobs:
         target:
           - {arch: amd64, runner: ubuntu-latest}
           - {arch: arm64, runner: ubuntu-26.04-arm}
+    env: &build
+      ARCH: ${{ matrix.target.arch }}
+      BUNDLE: zh3-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+      COVERAGE: ${{ matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - name: Set up stable Go
+        if: matrix.go-version == 'stable'
+        uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
-      - name: Check formatting, dependencies and vet
+          go-version: stable
+      - name: Set up Go 1.27 with Atomix intrinsics
+        if: matrix.go-version == '1.27.x'
+        working-directory: ${{ runner.temp }}
         run: |
-          go version
+          compiler=go1.27.5-atomix.080dc84062e1
+          case "$ARCH" in
+            amd64) digest=8f2debad7a2f6182cdb18e45d228946aec283be9c9afd4235bdb58e3e1bf6b5d ;;
+            arm64) digest=9a4b26af8258e506a0faf2d2646b8b592d14b8c637c9f92392ad225e4281edcb ;;
+            *) exit 1 ;;
+          esac
+          archive="$compiler.linux-$ARCH.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' -o "$archive" \
+            "https://github.com/hayabusa-cloud/go/releases/download/$compiler/$archive"
+          echo "$digest  $archive" | sha256sum -c -
+          tar -xzf "$archive"
+          echo "GOROOT=$RUNNER_TEMP/go" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Check formatting and dependencies
+        if: matrix.target.arch == 'amd64'
+        run: |
           files=$(gofmt -l .)
           if [[ -n "$files" ]]; then
             printf '%s\n' "$files"
@@ -53,28 +77,38 @@ jobs:
           go mod tidy -diff
           go mod verify
           git diff --exit-code -- go.mod go.sum
-          go vet ./...
+      - name: Vet native packages
+        run: go vet ./...
       - name: Cross-compile the other Linux targets
         if: matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x'
         run: |
-          for target in linux/riscv64 linux/loong64; do
-            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go test -c -o /dev/null ./...
+          for arch in riscv64 loong64; do
+            echo "Building linux/$arch"
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build ./...
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o /dev/null ./...
           done
       - name: Build normal and race test binaries
         run: |
           bundle="$RUNNER_TEMP/zh3-tests"
           mkdir -p "$bundle/normal" "$bundle/race"
-          go version > "$bundle/go-version.txt"
+          test "$(go env GOARCH)" = "$ARCH"
+          go version | tee "$bundle/go-version.txt"
           go list -m all > "$bundle/modules.txt"
           git rev-parse HEAD > "$bundle/revision.txt"
+          echo "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT $BUNDLE" > "$bundle/build.txt"
           CGO_ENABLED=0 go build -o "$bundle/loopback" ./examples/loopback
           go test -c -o "$bundle/normal/" ./...
-          go test -race -covermode=atomic -c -o "$bundle/race/" ./...
+          race=(-race)
+          if [[ $COVERAGE == true ]]; then
+            race+=(-covermode=atomic)
+          fi
+          go test "${race[@]}" -c -o "$bundle/race/" ./...
       - uses: actions/upload-artifact@v7
         with:
-          name: zh3-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          name: ${{ env.BUNDLE }}
           path: ${{ runner.temp }}/zh3-tests/
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
   native:
@@ -83,16 +117,21 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 5
     strategy: *targets
+    env: *build
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: zh3-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          name: ${{ env.BUNDLE }}
           path: ${{ runner.temp }}/zh3-tests
       - name: Run the native suites and collect statement coverage
         working-directory: ${{ runner.temp }}/zh3-tests
         run: |
           set -euo pipefail
-          cat revision.txt go-version.txt
+          cat build.txt revision.txt go-version.txt
+          test "$(<revision.txt)" = "$GITHUB_SHA"
+          IFS='/ ' read -r run attempt bundle < build.txt
+          [[ $run == "$GITHUB_RUN_ID" && $bundle == "$BUNDLE" && $attempt =~ ^[1-9][0-9]*$ ]]
+          (( attempt <= GITHUB_RUN_ATTEMPT ))
           uname -srmo
           kernel=$(uname -r)
           if ! dpkg --compare-versions "${kernel%%-*}" ge 6.18; then
@@ -122,12 +161,47 @@ jobs:
             run_suite "$binary" -test.timeout=120s
           done
           for binary in race/*.test; do
-            run_suite "$binary" -test.timeout=4m -test.coverprofile="${binary%.test}.cover"
-            grep '^coverage: ' "$RUNNER_TEMP/suite.log" >> "$GITHUB_STEP_SUMMARY"
+            args=(-test.timeout=4m)
+            if [[ $COVERAGE == true ]]; then
+              args+=("-test.coverprofile=${binary%.test}.cover")
+            fi
+            run_suite "$binary" "${args[@]}"
           done
-          grep -q '^code\.hybscloud\.com/zh3/' race/zh3.cover
+      - name: Combine package coverage
+        if: env.COVERAGE == 'true'
+        working-directory: ${{ runner.temp }}/zh3-tests
+        run: |
+          # Each test binary instruments only its own package.
+          echo 'mode: atomic' > coverage.out
+          for binary in normal/*.test; do
+            profile="race/$(basename "$binary" .test).cover"
+            grep -qx 'mode: atomic' "$profile"
+            grep -q '^code\.hybscloud\.com/zh3/' "$profile"
+            tail -n +2 "$profile" >> coverage.out
+          done
+          awk '
+            NR > 1 { total += $2; if ($3 > 0) hit += $2 }
+            END {
+              if (!hit) exit 1
+              printf "Tested packages: %.1f%% statement coverage (%d/%d)\n", 100 * hit / total, hit, total
+            }' coverage.out >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
+        if: env.COVERAGE == 'true'
         with:
-          name: zh3-coverage-${{ matrix.target.arch }}-${{ matrix.go-version }}
-          path: ${{ runner.temp }}/zh3-tests/race/*.cover
+          name: zh3-coverage-amd64-1.27.x
+          path: ${{ runner.temp }}/zh3-tests/coverage.out
+          overwrite: true
           if-no-files-found: error
+
+  coverage:
+    name: Coverage
+    needs: native
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/coverage.yml
+    with:
+      artifact: zh3-coverage-amd64-1.27.x

@@ -12,6 +12,10 @@ ulimit -l
 go test -run='^$' -bench=. -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s ./...
 ```
 
+## Hosted measurements
+
+After CI passes on `main`, [Benchmarks](https://github.com/hayabusa-cloud/zh3/actions/workflows/benchmarks.yml) reuses the Linux amd64 and arm64 binaries tested with [Atomix Go](https://github.com/hayabusa-cloud/go/releases). Each job checks ten samples per workload and reports mean time and allocations. Download `zh3-benchmarks-amd64` or `zh3-benchmarks-arm64` for individual samples, the source revision, compiler, module versions and runner details.
+
 ## Workloads
 
 | Benchmark | Timed operation |
