@@ -75,25 +75,30 @@ func TestCancelPendingAssociation(t *testing.T) {
 		}
 		return append(wire.AppendHeader(nil, wire.Headers, n), buf[:n]...)
 	}
-	open := func(p []byte) q.StreamWriter {
+	open := func(p []byte) (*q.Stream, q.StreamWriter) {
 		stream, err := f.OpenStream()
 		check(t, err)
 		w, err := f.StreamWriter(stream.ID)
 		check(t, err)
 		_, err = w.Write(p)
 		check(t, err)
-		return w
+		return stream, w
 	}
 	h := headers(connect)
-	parent := open(h[:len(h)-1])
+	_, parent := open(h[:len(h)-1])
 	prefix := wt.Prefix(nil, uint64(parent.ID()), false)
-	child := open(prefix)
-	check(t, child.RequireReliablePrefix(uint64(len(prefix))))
-	check(t, child.CloseWrite())
+	child, w := open(prefix)
+	check(t, w.RequireReliablePrefix(uint64(len(prefix))))
+	check(t, w.CloseWrite())
 
 	// Let the server process a later GET before canceling the partial request.
-	check(t, open(headers(get)).CloseWrite())
+	_, request := open(headers(get))
+	check(t, request.CloseWrite())
 	pump(t, rt, func() bool { return barrier })
 	check(t, parent.ResetWrite(uint64(zh3.RequestCancelled)))
 	pump(t, rt, func() bool { return reset })
+	if !child.ReliableSizeKnown || child.ReliableSize != 0 || child.FinalSize != 0 {
+		t.Fatalf("want RESET_STREAM_AT on empty reply, got reliable size (%d, %t), final size %d",
+			child.ReliableSize, child.ReliableSizeKnown, child.FinalSize)
+	}
 }

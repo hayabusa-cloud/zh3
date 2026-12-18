@@ -355,8 +355,13 @@ func (s *stream) shutdown(err error) {
 		if !s.rxDone {
 			_ = s.reader.StopRead(uint64(code))
 		}
-		if !s.txDone {
+		if !s.txDone && s.stop == nil {
 			if w, e := s.c.f.StreamWriter(s.id); e == nil {
+				// A session can end before attach protects the empty reply
+				// prefix required for RESET_STREAM_AT (WebTransport §4.4).
+				if s.kind == early && code == Code(wt.Gone) {
+					_ = w.RequireReliablePrefix(0)
+				}
 				_ = w.ResetWrite(uint64(code))
 			}
 		}
