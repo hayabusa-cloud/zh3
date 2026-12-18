@@ -26,13 +26,13 @@ type Config struct {
 	ExtendedConnect bool
 	// Priorities enables request priority fields, client updates and bounded priority scheduling.
 	Priorities bool
-	// Datagrams enables QUIC and HTTP Datagram negotiation. Ordinary
-	// CONNECT carries only stream data.
+	// Datagrams negotiates HTTP Datagrams over QUIC DATAGRAM frames.
+	// DATAGRAM capsules travel on the CONNECT stream independently.
 	Datagrams bool
 	// DatagramProtocols names additional Extended CONNECT protocols that
-	// define HTTP Datagram semantics. Prepare copies the list. Both
-	// ExtendedConnect and Datagrams must be enabled. The binding already
-	// recognizes connect-udp, connect-ip and negotiated WebTransport.
+	// support HTTP Datagrams, including DATAGRAM capsules. Prepare copies
+	// the list. The binding already recognizes connect-udp, connect-ip
+	// and negotiated WebTransport. Ordinary CONNECT carries stream data only.
 	DatagramProtocols []string
 	// OnSettings reports the peer's validated SETTINGS once.
 	OnSettings func(*Conn, Settings)
@@ -46,18 +46,21 @@ type Config struct {
 	// This includes automatic WebTransport refusals. A server that rejects
 	// CONNECT from OnHeaders still receives its request end.
 	OnEnd func(Exchange, error)
-	// OnGoAway receives the peer cutoff. Replay stays with the caller.
+	// OnGoAway receives the peer cutoff and signals all WebTransport
+	// sessions to wind down. Replay stays with the caller.
 	OnGoAway func(*Conn, uint64)
 	// OnControlReady signals that a refused GoAway or SetPriority
 	// can be retried. A wake does not reserve space.
 	OnControlReady func(*Conn)
-	// OnCapsule borrows each payload fragment of an accepted Extended
-	// CONNECT tunnel in place of OnData. Setting this callback selects
-	// the Capsule Protocol for extended CONNECT. The final flag ends
-	// one capsule. A rejected response still uses OnData.
-	// WebTransport handles its own control capsules.
+	// OnCapsule selects capsule parsing for accepted Extended CONNECT
+	// tunnels. It borrows each payload fragment in place of OnData.
+	// The final flag ends one capsule. A DATAGRAM capsule (type 0) on
+	// an unsupported protocol ends the exchange with DatagramError.
+	// Without OnCapsule, OnData receives the encoded bytes. The status
+	// and field restrictions for connect-udp and connect-ip still apply.
+	// Rejection bodies use OnData. WebTransport handles its own capsules.
 	OnCapsule func(x Exchange, kind uint64, fragment []byte, final bool)
-	// OnDatagram borrows a tunnel datagram for the duration of the call.
+	// OnDatagram borrows a QUIC-carried HTTP Datagram for the call.
 	OnDatagram func(Exchange, []byte)
 	// OnOpen runs once after authentication and critical stream setup, or
 	// on opening failure. Insufficient initial stream credit yields GeneralError.

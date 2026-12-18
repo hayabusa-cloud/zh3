@@ -162,6 +162,146 @@ func TestTunnel(t *testing.T) {
 	pump(t, rt, func() bool { return finished == 2 && datagrams == 1 && checked == 2 })
 }
 
+// A DATAGRAM capsule uses the request's protocol even when neither
+// endpoint negotiates QUIC DATAGRAM. A refused capsule ends only its stream.
+func TestDatagramCapsule(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	var client *zh3.Conn
+	var ended, other, datagrams int
+	var cause error
+	server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, ExtendedConnect: true,
+		DatagramProtocols: []string{"echo"},
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			check(t, x.Headers(ok[:1], nil))
+		},
+		OnCapsule: func(_ zh3.Exchange, kind uint64, _ []byte, _ bool) {
+			switch kind {
+			case 0:
+				datagrams++
+			case 1:
+				other++
+			}
+		},
+		OnEnd: func(x zh3.Exchange, err error) {
+			cause = err
+			ended++
+			if err == nil {
+				check(t, x.Finish(nil))
+			}
+		},
+	})
+	check(t, err)
+	_, err = b.Accept(server)
+	check(t, err)
+	var capsule []byte
+	p, err := b.Prepare(zh3.Config{TLS: cfg, ExtendedConnect: true,
+		OnSettings: func(c *zh3.Conn, _ zh3.Settings) { client = c },
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			if _, ok := x.DatagramLimit(); ok {
+				t.Fatal("QUIC datagrams disabled")
+			}
+			// Split the two-byte type of an unrelated empty capsule across DATA frames.
+			check(t, x.Send([]byte{0x40}, func(x zh3.Exchange, _ int, err error) {
+				check(t, err)
+				check(t, x.Send(append([]byte{1, 0}, capsule...), finish))
+			}))
+		},
+	})
+	check(t, err)
+	_, err = b.Dial(b.LocalAddr(), p)
+	check(t, err)
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return client != nil })
+	for i, tc := range []struct {
+		protocol string
+		data     []byte
+		want     error
+	}{
+		{"chat", []byte{0, 0}, zh3.DatagramError},
+		{"chat", []byte{0, 1, 'x'}, zh3.DatagramError},
+		{"echo", []byte{0, 0}, nil},
+		{"connect-udp", []byte{0, 1, 0}, nil},
+		{"connect-ip", []byte{0, 1, 0}, nil},
+	} {
+		fields := append([]zh3.Field(nil), connect[:5]...)
+		fields[4].Value = tc.protocol
+		capsule = tc.data
+		other, datagrams = 0, 0
+		_, err := client.Request(fields, nil)
+		check(t, err)
+		pump(t, rt, func() bool { return ended == i+1 })
+		want := 1
+		if tc.want != nil {
+			want = 0
+		}
+		if cause != tc.want || other != 1 || datagrams != want {
+			t.Fatalf("%s %x: end %v, other %d, datagrams %d", tc.protocol, tc.data, cause, other, datagrams)
+		}
+	}
+}
+
+func TestProxyConnectWithoutCapsuleHandler(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2})
+	cfg := credentials(t)
+	var body [2]string
+	for _, server := range []bool{true, false} {
+		p, err := b.Prepare(zh3.Config{TLS: cfg, Server: server, ExtendedConnect: true,
+			OnSettings: func(c *zh3.Conn, _ zh3.Settings) {
+				if server {
+					return
+				}
+				for i, token := range []string{"connect-udp", "connect-ip"} {
+					f := append([]zh3.Field(nil), connect[:5]...)
+					f[4].Value = token
+					bad := append(f, zh3.Field{Name: "content-length", Value: "0"})
+					if _, err := c.Request(bad, nil); err != zh3.MessageError {
+						t.Fatal(token, err)
+					}
+					x, err := c.Request(f, nil)
+					check(t, err)
+					if x.ID() != uint64(4*i) {
+						t.Fatal("refusal consumed a stream ID")
+					}
+				}
+			},
+			OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+				if !server {
+					check(t, x.Send([]byte{0, 1, 0}, finish))
+					return
+				}
+				for _, h := range [][]zh3.Field{
+					{ok[0], {Name: "content-type", Value: "text/plain"}},
+					{{Name: ":status", Value: "204"}},
+					{{Name: ":status", Value: "205"}},
+					{{Name: ":status", Value: "206"}},
+				} {
+					if err := x.Headers(h, nil); err != zh3.MessageError {
+						t.Fatal(h, err)
+					}
+				}
+				check(t, x.Headers(ok[:1], nil))
+			},
+			OnData: func(x zh3.Exchange, p []byte) int {
+				body[x.ID()/4] += string(p)
+				return len(p)
+			},
+		})
+		check(t, err)
+		if server {
+			_, err = b.Accept(p)
+		} else {
+			_, err = b.Dial(b.LocalAddr(), p)
+		}
+		check(t, err)
+	}
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return len(body[0]) == 3 && len(body[1]) == 3 })
+	if body != [2]string{"\x00\x01\x00", "\x00\x01\x00"} {
+		t.Fatalf("raw capsule bytes %q", body)
+	}
+}
+
 func TestCancelDuringDatagram(t *testing.T) {
 	rt, b := host(t, zh3.Options{Connections: 2})
 	cfg := credentials(t)

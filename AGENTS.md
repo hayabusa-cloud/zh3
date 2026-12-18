@@ -1,13 +1,24 @@
 # Using zh3
 
-Use `code.hybscloud.com/zh3` on Linux 6.18+ with Go 1.27+ and `io_uring`. Start with the [loopback example](examples/loopback/main_linux.go). The runtime owns the socket after `BindFD` succeeds.
+Use `code.hybscloud.com/zh3` for HTTP/3 and WebTransport on Go 1.27+ and Linux 6.18+ with `io_uring`. Start with the [loopback example](examples/loopback/main_linux.go).
 
-- Mount the binding before creating the runtime. Drive all connection operations and callbacks on that runtime’s owner. Keep callbacks nonblocking and return before polling again.
-- Supply TLS credentials and trust, an application deadline and an explicit server policy for WebTransport. Each successful `Accept` consumes one opening.
-- A refused request or send retains nothing. Retry shared admission after `WaitRequest` signals. An admitted send owns its suffix and reports cumulative local body progress once. Keep its input immutable through callback return.
-- Consume incoming spans or copy them before returning. A short count pauses the consumer until `Resume`. Keep send completion, receive FIN and application acknowledgment distinct.
-- Call `GoAway` with a server cutoff greater than every request ID already admitted. Existing WebTransport sessions can still receive data streams above that cutoff.
-- Use the WebTransport session only after `OnSession`. Stream IDs and session handles are local to the authenticated connection. A datagram is one best-effort attempt.
+## Drive a connection
+
+- Mount `b.Middleware()` before creating the `urex` runtime. A successful `BindFD` transfers socket ownership to the runtime. Keep operations and nonblocking callbacks on its owner. Return before polling again.
+- Supply TLS credentials and trust, a deadline and a WebTransport server policy. Each successful `Accept` or `Dial` consumes one opening.
+- After `Conn.Request` returns `iox.ErrWouldBlock`, call `WaitRequest(fn)`. A nil error means retry immediately. Only `iox.ErrWouldBlock` registers `fn`. Retry when `fn` receives nil. A wake reserves no capacity.
+- Retry a [busy send](README.md#retry-a-blocked-operation) when the preceding command’s result callback reports success. Refusal retains nothing. After admission, zh3 owns retries. Keep the input immutable through callback return or, with a nil callback, until connection close.
+- Consume or copy borrowed input before returning. A short count pauses delivery until `Resume`. Keep local send progress, receive FIN and application acknowledgment distinct.
+- Use a session only after `OnSession`. Handles and stream IDs belong to one connection. Each datagram send is one best-effort attempt.
+- For server `GoAway`, choose a multiple of four above every admitted request ID. Later cutoffs can only stay the same or decrease. Handle `OnGoAway` for the connection and `OnDrain` for one session. Existing sessions can still open streams above the cutoff.
+
+## Reason about one operation
+
+In a [guarded response](agents/ready.md), `iox` distinguishes progress from the reason to pause. A `tempo` cursor tracks the remaining bytes. A `cove` condition checks permission before each attempt. Use `kont` to retain a suspended action. Advance it on the owner with `takt`. Use `sess` to track what each peer still owes.
+
+For complex changes, model the protocol in [Koto](https://code.hybscloud.com/Koto) and generate Go from its checked intermediate representation.
+
+## Verify
 
 Run the following checks with access to a real Linux UDP socket and `io_uring`.
 

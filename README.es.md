@@ -302,9 +302,13 @@ Si `Reset` tiene éxito, los nuevos envíos y las llamadas posteriores a `Reset`
 
 ## Protocolos admitidos
 
-HTTP/3 usa QPACK estático y limita cada sección de campos decodificada a 8 KiB. CONNECT extendido, los datagramas HTTP y las prioridades de las solicitudes se activan explícitamente. Al activar WebTransport también se habilitan CONNECT extendido y los datagramas HTTP.
+HTTP/3 usa QPACK estático y limita cada sección de campos decodificada a 8 KiB. Las prioridades de las solicitudes son opcionales.
 
-CONNECT ordinario solo transporta datos del flujo. Con los datagramas HTTP habilitados, `zh3` reconoce `connect-udp`, `connect-ip` y WebTransport una vez negociado. En `Config.DatagramProtocols`, indica los demás protocolos de CONNECT extendido que admiten datagramas.
+CONNECT ordinario solo transporta datos del flujo. Para usar CONNECT extendido, activa `Config.ExtendedConnect` en ambos extremos. Activa `Config.Datagrams` para negociar tramas DATAGRAM de QUIC. Al configurar WebTransport se activan ambas opciones.
+
+Las cápsulas DATAGRAM viajan por el flujo CONNECT incluso si `Config.Datagrams` está desactivado. `zh3` admite datagramas HTTP para `connect-udp`, `connect-ip` y WebTransport una vez negociado. Indica en `Config.DatagramProtocols` los demás protocolos de CONNECT extendido que los admiten.
+
+Para `connect-udp` y `connect-ip`, responde desde `OnHeaders` en el servidor antes de esperar datos del túnel. `OnCapsule` recibe fragmentos de la carga útil. Si se omite, `OnData` recibe los bytes codificados. En ambos casos se aplican las mismas restricciones sobre los campos y los códigos de estado HTTP.
 
 WebTransport sigue el [borrador 17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html). QPACK dinámico, el envío proactivo del servidor y el uso de varias sesiones de WebTransport por conexión están deshabilitados.
 

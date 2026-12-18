@@ -91,6 +91,7 @@ const (
 	noConnect connectMode = iota
 	rawConnect
 	capsuleConnect
+	proxyConnect
 	wtConnect
 	wtHandlerRefused
 	wtPolicyRefused
@@ -102,6 +103,10 @@ func (c *Conn) connectMode(h section) connectMode {
 		return noConnect
 	case h.protocol == wt.Protocol:
 		return wtConnect
+	case h.protocol == "connect-udp" || h.protocol == "connect-ip":
+		// Both protocols require capsules even when OnData receives
+		// the encoded bytes (RFC 9298 §3 and RFC 9484 §4).
+		return proxyConnect
 	case h.protocol != "" && c.config.OnCapsule != nil:
 		return capsuleConnect
 	default:
@@ -109,7 +114,9 @@ func (c *Conn) connectMode(h section) connectMode {
 	}
 }
 
-func (m connectMode) capsules() bool { return m == capsuleConnect || m == wtConnect }
+func (m connectMode) capsules() bool {
+	return m == capsuleConnect || m == proxyConnect || m == wtConnect
+}
 
 func (m connectMode) discardInput() bool {
 	return m == wtHandlerRefused || m == wtPolicyRefused
@@ -118,15 +125,13 @@ func (m connectMode) discardInput() bool {
 func (s *stream) requestInfo(h *section, mode connectMode, fields []Field) {
 	s.head, s.connect = h.method == "HEAD", mode
 	s.initialPriority(fields)
-	// Keep the request's datagram permission (RFC 9297 §2) after
-	// the borrowed :protocol value expires.
+	// The request grant covers both capsules and QUIC DATAGRAM frames.
+	// Only the latter require transport negotiation (RFC 9297 §3.5).
 	if mode == wtConnect {
 		s.c.parent = s
-		s.datagrams = true
-	} else if h.protocol != "" && s.c.config.Datagrams {
-		s.datagrams = h.protocol == "connect-udp" || h.protocol == "connect-ip" ||
-			slices.Contains(s.c.config.DatagramProtocols, h.protocol)
 	}
+	s.datagrams = mode == wtConnect || mode == proxyConnect ||
+		h.protocol != "" && slices.Contains(s.c.config.DatagramProtocols, h.protocol)
 }
 
 func (s *stream) fieldContext(request bool) fieldContext {
@@ -203,7 +208,7 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 		switch s.connect {
 		case wtConnect:
 			s.refuseSession(wtHandlerRefused)
-		case capsuleConnect:
+		case capsuleConnect, proxyConnect:
 			s.resume(waitConnect)
 		}
 	}
@@ -212,8 +217,10 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 	return nil
 }
 
-// Send borrows data through done. A nil return transfers retry responsibility
-// to zh3. On refusal no bytes or callback are retained.
+// Send borrows data through done, or until connection close if done is nil.
+// A nil return transfers retry responsibility to zh3. On refusal no bytes
+// or callback are retained. For capsule tunnels the caller supplies the
+// encoded bytes and sends DATAGRAM capsules only on supporting protocols.
 func (x Exchange) Send(data []byte, done Result) error { return x.SendWhen(data, nil, done) }
 
 // SendWhen borrows data and reports progress like [Exchange.Send]. Before

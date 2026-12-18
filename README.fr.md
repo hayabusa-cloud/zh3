@@ -302,9 +302,13 @@ Une fois `Reset` réussi, tout nouvel envoi ou appel à `Reset` renvoie `zh3.Err
 
 ## Protocoles pris en charge
 
-HTTP/3 utilise QPACK statique et limite chaque section de champs décodée à 8 Kio. CONNECT étendu, les datagrammes HTTP et les priorités des requêtes s’activent explicitement. L’activation de WebTransport active aussi CONNECT étendu et les datagrammes HTTP.
+HTTP/3 utilise QPACK statique et limite chaque section de champs décodée à 8 Kio. Les priorités des requêtes sont facultatives.
 
-Un tunnel CONNECT classique transporte uniquement les données du flux. Lorsque les datagrammes HTTP sont activés, `zh3` reconnaît `connect-udp`, `connect-ip` et WebTransport après négociation. Indiquez dans `Config.DatagramProtocols` les autres protocoles CONNECT étendu qui prennent en charge les datagrammes.
+Un tunnel CONNECT classique transporte uniquement les données du flux. Pour utiliser CONNECT étendu, activez `Config.ExtendedConnect` aux deux extrémités. Activez `Config.Datagrams` pour négocier les trames DATAGRAM de QUIC. La configuration de WebTransport active ces deux options.
+
+Les capsules DATAGRAM empruntent le flux CONNECT même si `Config.Datagrams` est désactivé. `zh3` prend en charge les datagrammes HTTP pour `connect-udp`, `connect-ip` et WebTransport après négociation. Indiquez dans `Config.DatagramProtocols` les autres protocoles CONNECT étendu qui les prennent en charge.
+
+Pour `connect-udp` et `connect-ip`, répondez dans `OnHeaders` côté serveur avant d’attendre les données du tunnel. `OnCapsule` reçoit les fragments de la charge utile. En son absence, `OnData` reçoit les octets encodés. Les mêmes restrictions sur les champs et les codes d’état HTTP s’appliquent dans les deux cas.
 
 WebTransport cible le [brouillon 17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html). QPACK dynamique, le push serveur et la prise en charge de plusieurs sessions WebTransport par connexion sont désactivés.
 

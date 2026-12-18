@@ -302,9 +302,13 @@ CONNECT 成功后，使用传给 `OnSession` 的会话。调用 `Open(false)` �
 
 ## 协议支持
 
-HTTP/3 使用静态 QPACK，每个字段区解码后的大小上限为 8 KiB。可按需启用扩展 CONNECT、HTTP 数据报和请求优先级。启用 WebTransport 时会同时启用扩展 CONNECT 和 HTTP 数据报。
+HTTP/3 使用静态 QPACK，每个字段区解码后的大小上限为 8 KiB。可按需启用请求优先级。
 
-普通 CONNECT 仅传输流数据。启用 HTTP 数据报后，`zh3` 支持在 `connect-udp`、`connect-ip` 和已协商的 WebTransport 中使用数据报。对于其他支持数据报的扩展 CONNECT 协议，请在 `Config.DatagramProtocols` 中列出协议名称。
+普通 CONNECT 仅传输流数据。要使用扩展 CONNECT，请在客户端和服务端都启用 `Config.ExtendedConnect`。启用 `Config.Datagrams` 即可协商使用 QUIC DATAGRAM 帧。配置 WebTransport 时会自动启用这两个选项。
+
+DATAGRAM 胶囊通过 CONNECT 流传输，即使未启用 `Config.Datagrams` 也能使用。`zh3` 支持在 `connect-udp`、`connect-ip` 和已协商的 WebTransport 中使用 HTTP 数据报。请在 `Config.DatagramProtocols` 中列出其他支持 HTTP 数据报的扩展 CONNECT 协议。
+
+对于 `connect-udp` 和 `connect-ip`，服务端应先在 `OnHeaders` 中发送响应，再等待隧道数据。`OnCapsule` 接收载荷片段。若未设置此回调，`OnData` 会收到编码后的字节。两种方式对 HTTP 字段和状态码的限制相同。
 
 WebTransport 以[草案第 17 版](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html)为目标。动态 QPACK、服务器推送和同一连接上的多个 WebTransport 会话均未启用。
 

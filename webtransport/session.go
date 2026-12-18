@@ -69,7 +69,8 @@ type Handler struct {
 	OnEnd func(Stream, error)
 	// OnDatagram borrows one message for the duration of the call.
 	OnDatagram func(Session, []byte)
-	// OnDrain reports the peer's request to wind down the session.
+	// OnDrain reports a WT_DRAIN_SESSION capsule for this session.
+	// Handle connection-wide shutdown in zh3.Config.OnGoAway as well.
 	OnDrain func(Session)
 	// OnClose reports the peer close code and a borrowed UTF-8 reason.
 	// A clean FIN without a close capsule reports zero and an empty reason.

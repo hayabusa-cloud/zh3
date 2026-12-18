@@ -97,7 +97,7 @@ func (s *stream) receive() {
 
 func (s *stream) reject(code Code) {
 	switch code {
-	case MessageError, RequestRejected, RequestIncomplete:
+	case MessageError, RequestRejected, RequestIncomplete, DatagramError:
 		s.cancel(code.asError())
 	default:
 		s.c.closeWith(code)
@@ -227,11 +227,16 @@ func (s *stream) receiveData(p []byte) (int, Code) {
 			return len(p), 0
 		}
 		return s.capsules(p)
-	case capsuleConnect:
-		if s.tunnel {
+	case capsuleConnect, proxyConnect:
+		if fn := s.c.config.OnCapsule; s.tunnel && fn != nil {
 			n, part, done := s.capsule.Take(p)
+			// A partial header has no usable type yet. Type 0 requires
+			// the request's datagram grant, even for an empty capsule.
+			if (s.capsule.Payload || done) && s.capsule.Type == 0 && !s.datagrams {
+				return n, DatagramError
+			}
 			if len(part) > 0 || done {
-				s.c.config.OnCapsule(s.exchange(), s.capsule.Type, part[:len(part):len(part)], done)
+				fn(s.exchange(), s.capsule.Type, part[:len(part):len(part)], done)
 			}
 			return n, 0
 		}
