@@ -79,11 +79,12 @@ const (
 	awaitFinalHeaders messagePhase = iota
 	openBody
 	fixedBody
+	headersOnly
 	afterTrailers
 )
 
-// Only fixedBody can have bytes outstanding. Bodyless responses start
-// with the same zero count as a completed fixed-length body.
+// Only fixedBody can have bytes outstanding. At zero it still permits
+// trailers, whereas headersOnly ends the response at the final headers.
 type message struct {
 	phase     messagePhase
 	remaining wire.BodyLength
@@ -120,6 +121,27 @@ func token(v string, lower bool) bool {
 	return v != ""
 }
 
+// RFC 9110 §5.5 defines field-vchar as VCHAR or obs-text. A byte
+// above ASCII is opaque, even if it is not valid UTF-8.
+func fieldVChar(b byte) bool {
+	return '!' <= b && b <= '~' || b >= 0x80
+}
+
+func validFieldValue(v string) bool {
+	if v == "" {
+		return true
+	}
+	if !fieldVChar(v[0]) || !fieldVChar(v[len(v)-1]) {
+		return false
+	}
+	for i := 1; i < len(v)-1; i++ {
+		if b := v[i]; !fieldVChar(b) && b != ' ' && b != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
 func decimal(v string) (uint64, bool) {
 	var n uint64
 	for i := range len(v) {
@@ -136,8 +158,11 @@ func decimal(v string) (uint64, bool) {
 // message and the send cursor unchanged.
 func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 	var h section
-	if m.phase == afterTrailers {
+	switch m.phase {
+	case afterTrailers:
 		return h, FrameUnexpected
+	case headersOnly:
+		return h, MessageError
 	}
 	request, trailer := ctx == requestFields, m.hasFinalHeaders()
 	var regular, originSeen bool
@@ -149,7 +174,7 @@ func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 		if h.size > fieldLimit {
 			return h, ExcessiveLoad
 		}
-		if len(v) != 0 && (v[0] == ' ' || v[0] == '\t' || v[len(v)-1] == ' ' || v[len(v)-1] == '\t' || strings.ContainsAny(v, "\x00\r\n")) {
+		if !validFieldValue(v) {
 			return h, MessageError
 		}
 		if len(k) > 0 && k[0] == ':' {
@@ -188,11 +213,20 @@ func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 		if !token(k, true) {
 			return h, MessageError
 		}
+		if trailer {
+			// These fields apply before content processing (RFC 9110 §6.5.1).
+			switch k {
+			case "host", "origin", "content-length", "content-type", "te", "trailer",
+				"priority", "wt-available-protocols", "wt-protocol":
+				return h, MessageError
+			}
+		}
 		switch k {
 		case "connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding":
 			return h, MessageError
 		case "te":
-			if !request || trailer || !strings.EqualFold(v, "trailers") {
+			// Match the ASCII token, excluding wider Unicode case folds.
+			if !request || len(v) != len("trailers") || !strings.EqualFold(v, "trailers") {
 				return h, MessageError
 			}
 		case "origin":
@@ -215,7 +249,7 @@ func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 				continue
 			}
 			n, ok := decimal(v)
-			if trailer || !ok || h.hasContentLength && n != length {
+			if !ok || h.hasContentLength && n != length {
 				return h, MessageError
 			}
 			h.hasContentLength, length = true, n
@@ -245,8 +279,15 @@ func (m *message) headers(fields []Field, ctx fieldContext) (section, Code) {
 		if h.status == 205 && length != 0 {
 			return h, MessageError
 		}
-		// HEAD and 304 can describe a representation without carrying it.
-		if ctx == headResponse || h.status == 304 || ctx == responseFields && (h.status == 204 || h.status == 205) {
+		switch {
+		case h.status/100 == 2 && (ctx == connectResponse || ctx == receivedRawConnect):
+			// Successful CONNECT carries tunnel DATA even with status 204 or 205.
+			m.phase = openBody
+			return h, 0
+		case h.status == 204 || h.status == 304:
+			m.phase = headersOnly
+			return h, 0
+		case ctx == headResponse || h.status == 205:
 			m.phase = fixedBody
 			return h, 0
 		}
@@ -273,7 +314,7 @@ func (m *message) data(n uint64) Code {
 	switch m.phase {
 	case openBody:
 		return 0
-	case fixedBody:
+	case fixedBody, headersOnly:
 		if n > m.remaining.Observe() {
 			return MessageError
 		}

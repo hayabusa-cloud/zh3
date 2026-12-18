@@ -96,6 +96,24 @@ func TestRequestTargets(t *testing.T) {
 func TestFieldSections(t *testing.T) {
 	r, b := host(t, zh3.Options{Connections: 2})
 	cfg := credentials(t)
+	checkTrailerRefusals := func(x zh3.Exchange) {
+		t.Helper()
+		for _, f := range []zh3.Field{
+			{Name: "host", Value: "peer.test"},
+			{Name: "origin", Value: "https://peer.test"},
+			{Name: "content-length", Value: "0"},
+			{Name: "content-type", Value: "text/plain"},
+			{Name: "te", Value: "trailers"},
+			{Name: "trailer", Value: "checksum"},
+			{Name: "priority", Value: "u=2"},
+			{Name: "wt-available-protocols", Value: `"chat"`},
+			{Name: "wt-protocol", Value: `"chat"`},
+		} {
+			if err := x.Headers([]zh3.Field{f}, nil); err != zh3.MessageError {
+				t.Fatalf("%s in trailers returned %v", f.Name, err)
+			}
+		}
+	}
 	stage := 0
 	complete := false
 	for _, server := range []bool{true, false} {
@@ -116,9 +134,12 @@ func TestFieldSections(t *testing.T) {
 					append(get, zh3.Field{Name: "connection", Value: "keep-alive"}),
 					append(get, zh3.Field{Name: "foo", Value: " leading"}),
 					append(get, zh3.Field{Name: "te", Value: "gzip"}),
+					append(get, zh3.Field{Name: "te", Value: "trailer\u017f"}),
 					append(get, zh3.Field{Name: "origin", Value: "https://a"}, zh3.Field{Name: "origin", Value: "https://b"}),
 					append(get, zh3.Field{Name: "host", Value: ""}),
 					append(get, zh3.Field{Name: "x", Value: "bad\nvalue"}),
+					append(get, zh3.Field{Name: "x", Value: "a\x1fb"}),
+					append(get, zh3.Field{Name: "x", Value: "a\x7fb"}),
 					append(get, zh3.Field{Name: "X", Value: "invalid"}),
 					append(get, zh3.Field{Name: "content-length", Value: "18446744073709551616"}),
 					append(get, zh3.Field{Name: "content-length", Value: "x"}),
@@ -136,12 +157,10 @@ func TestFieldSections(t *testing.T) {
 				if _, err := c.Request(append(get, zh3.Field{Name: "x", Value: strings.Repeat("a", 8192)}), nil); err != zh3.ExcessiveLoad {
 					t.Fatal(err)
 				}
-				te := zh3.Field{Name: "te", Value: "trailers"}
-				x, e := c.Request(append(get, te), func(x zh3.Exchange, _ int, err error) {
+				fields := append(get, zh3.Field{Name: "te", Value: "Trailers"}, zh3.Field{Name: "x", Value: "a\t\x80\xff"})
+				x, e := c.Request(fields, func(x zh3.Exchange, _ int, err error) {
 					check(t, err)
-					if err := x.Headers([]zh3.Field{te}, nil); err != zh3.MessageError {
-						t.Fatalf("TE in request trailers gave %v", err)
-					}
+					checkTrailerRefusals(x)
 					check(t, x.Finish(nil))
 				})
 				check(t, e)
@@ -170,7 +189,7 @@ func TestFieldSections(t *testing.T) {
 					}
 					return
 				}
-				if trailer || field(f, "te") != "trailers" {
+				if trailer || field(f, "te") != "Trailers" || field(f, "x") != "a\t\x80\xff" {
 					t.Fatalf("unexpected request section %v", f)
 				}
 				if x.Headers(nil, nil) != zh3.MessageError || x.Finish(nil) != zh3.MessageError || x.Send(nil, nil) != zh3.FrameUnexpected {
@@ -190,6 +209,7 @@ func TestFieldSections(t *testing.T) {
 						}
 						check(t, x.Send([]byte("ready"), func(x zh3.Exchange, _ int, e error) {
 							check(t, e)
+							checkTrailerRefusals(x)
 							check(t, x.Headers([]zh3.Field{{Name: "checksum", Value: "ok"}}, func(x zh3.Exchange, _ int, err error) {
 								check(t, err)
 								if x.Headers(nil, nil) != zh3.FrameUnexpected {
@@ -227,6 +247,7 @@ func TestResponseLength(t *testing.T) {
 	head := slices.Clone(get)
 	head[0].Value = "HEAD"
 	tunnel := []zh3.Field{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "peer.test:443"}}
+	digest := []zh3.Field{{Name: "content-digest", Value: "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"}}
 	for _, tc := range []struct {
 		name           string
 		request        []zh3.Field
@@ -241,6 +262,8 @@ func TestResponseLength(t *testing.T) {
 		{"no-content", get, "204", "", "0", ""},
 		{"reset-content", get, "205", "", "1", ""},
 		{"tunnel", tunnel, "200", "", "5", "x"},
+		{"tunnel-204", tunnel, "204", "", "", "x"},
+		{"tunnel-205", tunnel, "205", "", "", "x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, b := host(t, zh3.Options{Connections: 2})
@@ -249,6 +272,7 @@ func TestResponseLength(t *testing.T) {
 			if tc.length != "" {
 				fields = append(fields, zh3.Field{Name: "content-length", Value: tc.length})
 			}
+			wantTrailer := tc.status == "200" && tc.length == "0"
 			server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg, OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
 				if tc.forbidden != "" {
 					bad := append(fields[:1:1], zh3.Field{Name: "content-length", Value: tc.forbidden})
@@ -265,19 +289,35 @@ func TestResponseLength(t *testing.T) {
 					if err := x.Send([]byte("x"), nil); err != zh3.MessageError {
 						t.Fatalf("unexpected DATA result %v", err)
 					}
+					switch {
+					case wantTrailer:
+						check(t, x.Headers(digest, finish))
+						return
+					case tc.status == "204" || tc.status == "304":
+						if err := x.Headers(digest, nil); err != zh3.MessageError {
+							t.Fatalf("unexpected trailer result %v", err)
+						}
+					}
 					check(t, x.Finish(nil))
 				}))
 			}})
 			check(t, err)
 			_, err = b.Accept(server)
 			check(t, err)
-			var received, ended bool
+			var received, trailer, ended bool
 			var body string
 			client, err := b.Prepare(zh3.Config{TLS: cfg, OnOpen: func(c *zh3.Conn, err error) {
 				check(t, err)
 				_, err = c.Request(tc.request, finish)
 				check(t, err)
-			}, OnHeaders: func(_ zh3.Exchange, f []zh3.Field, _ bool) {
+			}, OnHeaders: func(_ zh3.Exchange, f []zh3.Field, trailing bool) {
+				if trailing {
+					if !received || trailer || !slices.Equal(f, digest) {
+						t.Fatalf("unexpected trailers %v", f)
+					}
+					trailer = true
+					return
+				}
 				if received || !slices.Equal(f, fields) {
 					t.Fatalf("unexpected fields %v, want %v", f, fields)
 				}
@@ -294,6 +334,9 @@ func TestResponseLength(t *testing.T) {
 			check(t, err)
 			check(t, r.Start(t.Context()))
 			pump(t, r, func() bool { return ended })
+			if trailer != wantTrailer {
+				t.Fatalf("trailer %v, want %v", trailer, wantTrailer)
+			}
 			if !received || body != tc.body {
 				t.Fatalf("headers %v, body %q, want %q", received, body, tc.body)
 			}

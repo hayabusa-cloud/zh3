@@ -11,6 +11,74 @@ import (
 	q "code.hybscloud.com/zqic"
 )
 
+func TestConnectRequestLength(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2, SendBuffer: 8})
+	cfg := credentials(t)
+	request := []zh3.Field{
+		{Name: ":method", Value: "CONNECT"},
+		{Name: ":authority", Value: "peer.test:443"},
+		{Name: "content-length", Value: "0"},
+	}
+	const payload = "more than one write"
+	var received string
+	server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg,
+		OnHeaders: func(x zh3.Exchange, f []zh3.Field, _ bool) {
+			if field(f, "content-length") != "0" {
+				t.Fatal(f)
+			}
+			check(t, x.Headers(ok[:1], nil))
+		},
+		OnData: func(_ zh3.Exchange, p []byte) int {
+			received += string(p)
+			return len(p)
+		},
+		OnEnd: func(x zh3.Exchange, err error) {
+			check(t, err)
+			check(t, x.Finish(nil))
+		},
+	})
+	check(t, err)
+	_, err = b.Accept(server)
+	check(t, err)
+	var ended bool
+	client, err := b.Prepare(zh3.Config{TLS: cfg,
+		OnOpen: func(c *zh3.Conn, err error) {
+			check(t, err)
+			_, err = c.Request(request, func(x zh3.Exchange, _ int, err error) {
+				check(t, err)
+				if err := x.Send([]byte(payload), nil); err != zh3.MessageError {
+					t.Fatalf("DATA before acceptance returned %v", err)
+				}
+			})
+			check(t, err)
+		},
+		OnHeaders: func(x zh3.Exchange, f []zh3.Field, _ bool) {
+			if field(f, ":status") != "200" {
+				t.Fatal(f)
+			}
+			check(t, x.Send([]byte(payload), func(x zh3.Exchange, n int, err error) {
+				check(t, err)
+				if n != len(payload) {
+					t.Fatal(n)
+				}
+				check(t, x.Finish(nil))
+			}))
+		},
+		OnEnd: func(_ zh3.Exchange, err error) {
+			check(t, err)
+			ended = true
+		},
+	})
+	check(t, err)
+	_, err = b.Dial(b.LocalAddr(), client)
+	check(t, err)
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return ended })
+	if received != payload {
+		t.Fatalf("tunnel delivered %q, want %q", received, payload)
+	}
+}
+
 func TestTunnel(t *testing.T) {
 	rt, b := host(t, zh3.Options{Connections: 2})
 	cfg := credentials(t)

@@ -160,8 +160,9 @@ func (x Exchange) canSend() error {
 }
 
 // Headers queues an informational or final server response, or trailers
-// from either role. Fields are copied before return. Retry a busy direction
-// from its current Result.
+// from either role. Include a field in trailers only if its definition
+// permits that use (RFC 9110 §6.5.1). Fields are copied before return.
+// Retry a busy direction from its current Result.
 func (x Exchange) Headers(fields []Field, done Result) error {
 	if err := x.canSend(); err != nil {
 		return err

@@ -24,10 +24,13 @@ var (
 
 // Options sets owner-local capacities. Zero selects the documented default.
 type Options struct {
-	Connections int // concurrent openings and connections, default 1
-	Streams     int // concurrent application streams per connection and initiator, default 16
+	Connections int // concurrent openings and connections, 1–65535, default 1
+	Streams     int // concurrent application streams per connection and initiator, 1–4096, default 16
 	Batch       int // maximum connection visits per turn, default 32
-	SendBuffer  int // QUIC send window per writer, power of two, default 4096
+
+	// SendBuffer sets the QUIC send window per writer in bytes (default 4096).
+	// Use a power of two. The minimum is 4 bytes for HTTP/3 and 16 for WebTransport.
+	SendBuffer int
 }
 
 // Binding owns one UDP service and one HTTP driver. Mount it on one urex

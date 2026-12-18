@@ -150,6 +150,17 @@ func (s *stream) publish() {
 	c := s.c
 	s.accepting = false
 	s.tunnel = true
+	if s.connect == rawConnect {
+		// Request Content-Length no longer bounds tunnel DATA (RFC 9114 §4.4).
+		req := &s.out
+		if c.config.Server {
+			req = &s.in
+		}
+		if req.phase == fixedBody {
+			*req = message{phase: openBody}
+		}
+		return
+	}
 	s.resume(waitConnect)
 	if s.connect != wtConnect {
 		return
