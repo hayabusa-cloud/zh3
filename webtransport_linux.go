@@ -45,7 +45,6 @@ type associationState struct {
 	awaiting                                    int
 	sessionID                                   q.StreamID
 	capsule                                     wire.Capsule
-	capsuleN                                    int
 	localChild                                  bool
 }
 
@@ -250,16 +249,27 @@ func (p sessionPort) Capsule(id uint64, close bool, code uint32, msg string) err
 
 func (s *stream) capsules(p []byte) (int, Code) {
 	n, b, done := s.capsule.Take(p)
+	if !done && !s.capsule.Payload {
+		return n, 0 // incomplete header
+	}
 	switch s.capsule.Type {
+	case 0: // DATAGRAM (RFC 9297 §3.5)
+		fn := s.c.config.WebTransport.OnDatagram
+		if fn == nil || s.c.liveSession() != s {
+			break
+		}
+		// CONNECT has no further field sections after a 2xx response.
+		if msg := s.capsule.Datagram(s.readBuf, b); msg != nil {
+			fn(s.session(), msg)
+		}
 	case wt.Close:
-		if s.capsuleN+len(b) > 1028 {
+		if s.capsule.Size-s.capsule.Left > 1028 {
 			return n, MessageError
 		}
-		s.capsuleN += copy(s.readBuf[s.capsuleN:], b)
+		v := s.capsule.Collect(s.readBuf, b)
 		if !done {
-			return n, 0
+			break
 		}
-		v := s.readBuf[:s.capsuleN]
 		if len(v) < 4 || !utf8.Valid(v[4:]) {
 			return n, MessageError
 		}
@@ -292,7 +302,7 @@ func (s *stream) peerClose(trailing bool) {
 	} else {
 		s.cancelConnectReply()
 	}
-	v := s.readBuf[:s.capsuleN]
+	v := s.readBuf[:s.capsule.Size]
 	reason := unsafe.String(unsafe.SliceData(v[4:]), len(v)-4)
 	s.releaseSession(nil, binary.BigEndian.Uint32(v), reason)
 }

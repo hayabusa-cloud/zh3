@@ -69,7 +69,7 @@ func (s *stream) send() {
 		} else {
 			p = t.data[t.cursor.Observe():]
 			size := 16384
-			if s.priority.Incremental {
+			if s.hint.Incremental {
 				size = 4096
 			}
 			p = p[:min(len(p), size)]

@@ -67,7 +67,9 @@ type Handler struct {
 	OnData func(Stream, []byte) int
 	// OnEnd reports completion of a receive direction, including resets.
 	OnEnd func(Stream, error)
-	// OnDatagram borrows one message for the duration of the call.
+	// OnDatagram borrows one complete message for the duration of the call.
+	// It receives QUIC DATAGRAM payloads and DATAGRAM capsules on CONNECT.
+	// Capsules larger than 8 KiB are discarded.
 	OnDatagram func(Session, []byte)
 	// OnDrain reports a WT_DRAIN_SESSION capsule for this session.
 	// Handle connection-wide shutdown in zh3.Config.OnGoAway as well.

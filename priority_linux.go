@@ -20,7 +20,7 @@ func (x Exchange) Priority() Priority {
 	if !x.live() {
 		return wire.DefaultPriority()
 	}
-	return x.s.priority
+	return x.s.hint.Priority
 }
 
 // SetPriority replaces a client's request hint. A busy control writer
@@ -49,7 +49,7 @@ func (x Exchange) SetPriority(v Priority) error {
 		b = append(b, ',', ' ', 'i')
 	}
 	w.n, w.off, w.ready = len(b), 0, true
-	s.priority = v
+	s.hint.Priority = v
 	c.mark()
 	return nil
 }
@@ -63,25 +63,23 @@ func (c *Conn) updatePriority(p []byte) Code {
 		return IDError
 	}
 	id := q.StreamID(v)
-	vprio, ok := wire.ParsePriority(p[n:])
-	if !ok {
-		return 0
-	}
-	// A pending ID has no live stream. Only a miss needs a stream lookup.
-	if c.hints.Update(id, vprio) {
-		return 0
-	}
-	if s := c.find(id); s != nil {
+	hint := c.hints.Pending(id)
+	if hint == nil {
+		s := c.find(id)
+		if s == nil {
+			return 0
+		}
 		if s.kind != unknown && s.kind != request {
 			return IDError
 		}
-		s.priority, s.updated = vprio, true
+		hint = &s.hint
 	}
+	hint.Apply(wire.ParsePriority(p[n:]))
 	return 0
 }
 
 func (s *stream) initialPriority(fields []Field) {
-	if !s.c.config.Priorities || s.updated {
+	if !s.c.config.Priorities || s.hint.Updated {
 		return
 	}
 	p := wire.DefaultPriority()
@@ -100,7 +98,7 @@ func (s *stream) initialPriority(fields []Field) {
 			return
 		}
 	}
-	s.priority = p
+	s.hint.Priority = p
 }
 
 // Alternate a preferred write with FIFO service. At least one original
@@ -127,9 +125,9 @@ func (c *Conn) pick() *stream {
 			break
 		}
 		if probe.write {
-			v := probe.priority
+			v := probe.hint
 			if probe.kind == child && c.parent != nil {
-				v = c.parent.priority
+				v = c.parent.hint
 			}
 			if v.Urgency < best {
 				best, before = v.Urgency, prev

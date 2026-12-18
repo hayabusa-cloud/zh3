@@ -162,7 +162,7 @@ func (s *stream) parse(p []byte) (int, Code) {
 			if s.kind != unknown || s.started {
 				return n, FrameUnexpected
 			}
-			if s.updated {
+			if s.hint.Targeted {
 				return n, IDError
 			}
 			s.kind = association

@@ -82,8 +82,7 @@ func (s *stream) resume(reason pauseReason) {
 
 type stream struct {
 	pause     pauseReason
-	priority  Priority
-	updated   bool
+	hint      wire.PriorityHint
 	connect   connectMode
 	datagrams bool
 	associationState
@@ -182,7 +181,7 @@ func (s *stream) mark() {
 
 func (s *stream) bind(c *Conn, id q.StreamID, kind kind) error {
 	s.c, s.id, s.kind = c, id, kind
-	s.priority, s.updated = c.hints.Bind(id)
+	s.hint = c.hints.Bind(id)
 	r, err := c.f.StreamReader(id)
 	if err != nil {
 		return err

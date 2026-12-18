@@ -17,6 +17,8 @@ Use the session `s` passed to `OnSession`.
 | Best effort | `s.Datagram(p)` tries once. Reuse `p` on return, even on error. |
 | Stop one direction | `Reset(code)` ends sending. `Stop(code)` ends receiving. The [send result and `OnEnd`](../session_lifetime_linux_test.go) keep their respective codes. |
 
+`OnDatagram` receives one complete message from a QUIC DATAGRAM frame or a DATAGRAM capsule on CONNECT. Copy the bytes before returning if you need them later. zh3 discards capsules with payloads larger than 8 KiB.
+
 `OnDrain` asks one session to wind down. [`OnGoAway`](connection.md#drain-before-closing) applies to the connection. Retry blocked `s.Drain()` or `s.Close(code, reason)` in `Handler.OnControlReady` unless `OnClose` ends the wait. A successful close immediately prevents new streams and datagrams.
 
 ```sh

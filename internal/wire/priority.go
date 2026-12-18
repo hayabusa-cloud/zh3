@@ -81,6 +81,20 @@ type Priority struct {
 
 func DefaultPriority() Priority { return Priority{Urgency: 3} }
 
+// PriorityHint records a request target independently of the last usable
+// priority. A malformed value still identifies a stream (RFC 9218 §7.2).
+type PriorityHint struct {
+	Priority
+	Targeted, Updated bool
+}
+
+func (h *PriorityHint) Apply(p Priority, valid bool) {
+	h.Targeted = true
+	if valid {
+		h.Priority, h.Updated = p, true
+	}
+}
+
 // PriorityWindow keeps the last update for each client bidirectional stream
 // that can still arrive. The zero value disables priority buffering.
 type PriorityWindow struct {
@@ -89,9 +103,8 @@ type PriorityWindow struct {
 }
 
 type prioritySlot struct {
-	id    q.StreamID
-	value Priority
-	set   bool
+	id   q.StreamID
+	hint PriorityHint
 
 	// A bucket head belongs to the array position. Only the next link
 	// follows the stream ID. Links use one-based indices, with zero for nil.
@@ -103,7 +116,7 @@ type prioritySlot struct {
 func NewPriorityWindow(n int) PriorityWindow {
 	w := PriorityWindow{slots: make([]prioritySlot, n)}
 	for i := range w.slots {
-		w.slots[i] = prioritySlot{id: w.next, value: DefaultPriority(), head: uint16(i + 1)}
+		w.slots[i] = prioritySlot{id: w.next, head: uint16(i + 1)}
 		w.next += 4
 	}
 	return w
@@ -129,22 +142,20 @@ func (w *PriorityWindow) find(id q.StreamID) *uint16 {
 	return nil
 }
 
-// Update replaces a pending hint. A miss leaves live-stream lookup to the caller.
-func (w *PriorityWindow) Update(id q.StreamID, p Priority) bool {
+// Pending borrows the hint until Bind. A miss leaves live-stream lookup to the caller.
+func (w *PriorityWindow) Pending(id q.StreamID) *PriorityHint {
 	link := w.find(id)
 	if link == nil {
-		return false
+		return nil
 	}
-	s := &w.slots[*link-1]
-	s.value, s.set = p, true
-	return true
+	return &w.slots[*link-1].hint
 }
 
 // Bind replaces only this ID with the next one QUIC can make available.
-func (w *PriorityWindow) Bind(id q.StreamID) (Priority, bool) {
+func (w *PriorityWindow) Bind(id q.StreamID) PriorityHint {
 	link := w.find(id)
 	if link == nil {
-		return DefaultPriority(), false
+		return PriorityHint{Priority: DefaultPriority()}
 	}
 	i := *link
 	s := &w.slots[i-1]
@@ -153,7 +164,10 @@ func (w *PriorityWindow) Bind(id q.StreamID) (Priority, bool) {
 	s.id, s.next = w.next, *head
 	*head = i
 	w.next += 4
-	p, set := s.value, s.set
-	s.value, s.set = DefaultPriority(), false
-	return p, set
+	h := s.hint
+	s.hint = PriorityHint{}
+	if !h.Updated {
+		h.Priority = DefaultPriority()
+	}
+	return h
 }

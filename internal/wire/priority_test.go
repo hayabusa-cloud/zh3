@@ -14,27 +14,56 @@ import (
 
 func TestPriorityWindow(t *testing.T) {
 	var disabled wire.PriorityWindow
-	if disabled.Update(0, wire.Priority{}) {
+	if disabled.Pending(0) != nil {
 		t.Fatal("disabled window accepted a hint")
 	}
-	if p, ok := disabled.Bind(0); ok || p != wire.DefaultPriority() {
-		t.Fatal(p, ok)
+	initial := wire.PriorityHint{Priority: wire.DefaultPriority()}
+	if p := disabled.Bind(0); p != initial {
+		t.Fatal(p)
 	}
 
 	w := wire.NewPriorityWindow(1)
-	if p, ok := w.Bind(0); ok || p != wire.DefaultPriority() {
-		t.Fatal(p, ok)
+	if p := w.Bind(0); p != initial {
+		t.Fatal(p)
 	}
 	want := wire.Priority{Urgency: 1, Incremental: true}
 	for _, id := range []q.StreamID{4, 8} {
-		if w.Update(id-4, wire.Priority{Urgency: 6}) {
+		if w.Pending(id-4) != nil {
 			t.Fatalf("stream %d was already bound", id-4)
 		}
-		w.Update(id, wire.Priority{Urgency: 5})
-		w.Update(id, want)
-		w.Update(id-4, wire.Priority{})
-		if p, ok := w.Bind(id); !ok || p != want {
-			t.Fatalf("stream %d got %v, %v", id, p, ok)
+		w.Pending(id).Apply(wire.Priority{Urgency: 5}, true)
+		w.Pending(id).Apply(want, true)
+		if p := w.Bind(id); !p.Updated || p.Priority != want {
+			t.Fatalf("stream %d got %v", id, p)
+		}
+	}
+}
+
+func TestPriorityTarget(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		for _, valid := range []bool{true, false} {
+			w := wire.NewPriorityWindow(1)
+			var live wire.PriorityHint
+			h := w.Pending(0)
+			if !early {
+				live = w.Bind(0)
+				h = &live
+			}
+			want := wire.DefaultPriority()
+			if valid {
+				h.Apply(wire.ParsePriority([]byte("u=1")))
+				want.Urgency = 1
+			}
+			h.Apply(wire.ParsePriority([]byte("u=")))
+			if early {
+				live = w.Bind(0)
+			}
+			if !live.Targeted || live.Updated != valid || live.Priority != want {
+				t.Fatalf("early=%t valid=%t got %+v", early, valid, live)
+			}
+			if next := w.Bind(4); next.Targeted || next.Updated || next.Priority != wire.DefaultPriority() {
+				t.Fatal("reused slot inherited priority", next)
+			}
 		}
 	}
 }
@@ -46,15 +75,17 @@ func TestPriorityWindowCollisions(t *testing.T) {
 		w.Bind(id)
 	}
 	for _, id := range []q.StreamID{0, 12, 24} {
-		if !w.Update(id, wire.Priority{Urgency: uint8(id / 4)}) {
+		h := w.Pending(id)
+		if h == nil {
 			t.Fatalf("missing stream %d", id)
 		}
+		h.Apply(wire.Priority{Urgency: uint8(id / 4)}, true)
 	}
 	// Remove the middle entry before either neighbor.
 	for _, id := range []q.StreamID{12, 24, 0} {
 		want := wire.Priority{Urgency: uint8(id / 4)}
-		if p, ok := w.Bind(id); !ok || p != want {
-			t.Fatalf("stream %d got %v, %v", id, p, ok)
+		if p := w.Bind(id); !p.Updated || p.Priority != want {
+			t.Fatalf("stream %d got %v", id, p)
 		}
 	}
 }
@@ -62,20 +93,22 @@ func TestPriorityWindowCollisions(t *testing.T) {
 func TestPriorityWindowReordered(t *testing.T) {
 	w := wire.NewPriorityWindow(2)
 	// Leave 0 pending while the other slot turns over repeatedly.
-	w.Update(0, wire.Priority{})
+	w.Pending(0).Apply(wire.Priority{}, true)
 	for id := q.StreamID(4); id <= 32; id += 4 {
 		w.Bind(id + 1) // server bidirectional
 		w.Bind(id + 2) // client unidirectional
-		if w.Update(id+4, wire.Priority{}) {
+		if w.Pending(id+4) != nil {
 			t.Fatalf("stream %d is beyond the window", id+4)
 		}
-		if p, ok := w.Bind(id); ok || p != wire.DefaultPriority() {
+		if p := w.Bind(id); p.Targeted || p.Priority != wire.DefaultPriority() {
 			t.Fatalf("stream %d inherited %v", id, p)
 		}
-		w.Update(id, wire.Priority{Urgency: 7})
+		if w.Pending(id) != nil {
+			t.Fatal("bound stream remains pending", id)
+		}
 	}
-	if p, ok := w.Bind(0); !ok || p != (wire.Priority{}) {
-		t.Fatal(p, ok)
+	if p := w.Bind(0); !p.Updated || p.Priority != (wire.Priority{}) {
+		t.Fatal(p)
 	}
 }
 
@@ -87,20 +120,20 @@ func BenchmarkPriorityWindow(b *testing.B) {
 				p := wire.Priority{Urgency: 1, Incremental: true}
 				var id q.StreamID
 				if order == "delayed" {
-					w.Update(0, wire.Priority{Urgency: 7})
+					w.Pending(0).Apply(wire.Priority{Urgency: 7}, true)
 					id = 4
 				}
 				b.ReportAllocs()
 				for b.Loop() {
-					w.Update(id, p)
-					if got, ok := w.Bind(id); !ok || got != p {
-						b.Fatal(id, got, ok)
+					w.Pending(id).Apply(p, true)
+					if got := w.Bind(id); !got.Updated || got.Priority != p {
+						b.Fatal(id, got)
 					}
 					id += 4
 				}
 				if order == "delayed" {
-					if got, ok := w.Bind(0); !ok || got.Urgency != 7 {
-						b.Fatal(got, ok)
+					if got := w.Bind(0); !got.Updated || got.Urgency != 7 {
+						b.Fatal(got)
 					}
 				}
 			})
