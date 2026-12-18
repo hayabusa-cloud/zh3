@@ -106,3 +106,41 @@ var static = [...]Field{
 	{"x-frame-options", "deny"},
 	{"x-frame-options", "sameorigin"},
 }
+
+// The last byte separates the common pseudo-fields. One-based links
+// preserve table order, including index zero and disjoint runs of :status.
+var (
+	first [256]uint8
+	next  [len(static)]uint8
+)
+
+func init() {
+	for i := len(static) - 1; i >= 0; i-- {
+		name := static[i].Name
+		last := name[len(name)-1]
+		next[i] = first[last]
+		first[last] = uint8(i + 1)
+	}
+}
+
+// lookup prefers an exact match, then the first matching name.
+func lookup(f Field) (index int, exact bool) {
+	if f.Name == "" {
+		return -1, false
+	}
+	name := -1
+	last := f.Name[len(f.Name)-1]
+	for link := first[last]; link != 0; link = next[link-1] {
+		i := int(link) - 1
+		if static[i].Name != f.Name {
+			continue
+		}
+		if static[i].Value == f.Value {
+			return i, true
+		}
+		if name < 0 {
+			name = i
+		}
+	}
+	return name, false
+}

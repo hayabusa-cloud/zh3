@@ -5,7 +5,6 @@
 package qpack_test
 
 import (
-	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -29,29 +28,54 @@ func TestStaticQPACK(t *testing.T) {
 		}
 	}
 	want := []qpack.Field{{":method", "GET"}, {":authority", "peer.test"}, {"x-custom", "value"}, {"user-agent", "test"}}
+	checkEncoding(t, want...)
 	var b [256]byte
 	n = qpack.Encode(b[:], want)
-	ref := q.NewQpackEncoder(0)
-	var other [256]byte
-	var input []q.QpackEntry
-	for _, f := range want {
-		input = append(input, q.QpackEntry(f))
-	}
-	if k := ref.EncodeFieldSection(other[:], input); !bytes.Equal(b[:n], other[:k]) {
-		t.Fatal(b[:n], other[:k])
-	}
-	for i := range n {
-		clear(other[:])
-		if qpack.Encode(other[:i], want) != 0 || other != [256]byte{} {
-			t.Fatal(i)
-		}
-	}
 	count, e := qpack.Decode(b[:n], out[:], arena[:], 256)
 	if e != nil || !slices.Equal(out[:count], want) {
 		t.Fatal(out, e)
 	}
 	if a := testing.AllocsPerRun(500, func() { qpack.Decode(sample, out[:], arena[:], 256); qpack.Encode(b[:], want) }); a != 0 {
 		t.Fatal(a)
+	}
+}
+
+func TestStaticReferences(t *testing.T) {
+	checkEncoding(t)                // Only the two-byte section prefix.
+	checkEncoding(t, qpack.Field{}) // HTTP validates names separately.
+	for i := range 99 {
+		entry, ok := q.QpackStaticGet(i)
+		if !ok {
+			t.Fatal(i)
+		}
+		checkEncoding(t, qpack.Field(entry))
+		checkEncoding(t, qpack.Field{Name: entry.Name, Value: "unlisted"})
+	}
+}
+
+func checkEncoding(t *testing.T, fields ...qpack.Field) {
+	t.Helper()
+	var input []q.QpackEntry
+	for _, f := range fields {
+		input = append(input, q.QpackEntry(f))
+	}
+	var blank [256]byte
+	for i := range blank {
+		blank[i] = 0xff
+	}
+	want := blank
+	n := q.NewQpackEncoder(0).EncodeFieldSection(want[:], input)
+	for _, size := range [...]int{len(blank), n} {
+		got := blank
+		if k := qpack.Encode(got[:size], fields); k != n || got != want {
+			t.Fatalf("%q in %d bytes: got %x, want %x", fields, size, got[:k], want[:n])
+		}
+	}
+	for size := range n {
+		got := blank
+		if qpack.Encode(got[:size], fields) != 0 || got != blank {
+			t.Fatalf("%q: modified short buffer of %d bytes", fields, size)
+		}
 	}
 }
 

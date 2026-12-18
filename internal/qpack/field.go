@@ -154,25 +154,13 @@ func (w *output) encode(fields []Field) {
 	w.put(0)
 	w.put(0)
 	for _, f := range fields {
-		name, index := -1, -1
-		for i := range static {
-			if static[i].Name != f.Name {
-				continue
-			}
-			if name < 0 {
-				name = i
-			}
-			if static[i].Value == f.Value {
-				index = i
-				break
-			}
-		}
-		if index >= 0 {
+		index, exact := lookup(f)
+		if exact {
 			w.integer(0xc0, 6, index)
 			continue
 		}
-		if name >= 0 {
-			w.integer(0x50, 4, name)
+		if index >= 0 {
+			w.integer(0x50, 4, index)
 		} else {
 			w.str(0x20, 3, f.Name)
 		}
@@ -180,14 +168,27 @@ func (w *output) encode(fields []Field) {
 	}
 }
 
+// A literal needs at most two ten-byte prefixed integers in addition
+// to its name and value. Only tight buffers need an exact sizing pass.
+func fits(size int, fields []Field) bool {
+	left := size - 2 // Required Insert Count and Delta Base
+	for _, f := range fields {
+		left -= len(f.Name) + len(f.Value) + 20
+		if left < 0 {
+			var w output
+			w.encode(fields)
+			return w.n <= size
+		}
+	}
+	return left >= 0
+}
+
 // Encode leaves dst unchanged if the whole field section does not fit.
 func Encode(dst []byte, fields []Field) int {
-	var w output
-	w.encode(fields)
-	if len(dst) < w.n {
+	if !fits(len(dst), fields) {
 		return 0
 	}
-	w = output{dst: dst}
+	w := output{dst: dst}
 	w.encode(fields)
 	return w.n
 }
