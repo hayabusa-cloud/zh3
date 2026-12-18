@@ -358,6 +358,11 @@ func (s *stream) headers(p []byte) Code {
 	return 0
 }
 
+// A partial request or one waiting for SETTINGS has no method yet.
+func (s *stream) unclassifiedRequest() bool {
+	return s.kind == unknown || s.kind == request && s.c.config.Server && !s.in.hasFinalHeaders()
+}
+
 // admitRequest makes the decision at the first complete field section.
 // While SETTINGS is missing only the encoded bytes survive the turn.
 func (s *stream) admitRequest(h section, fields []Field, size int) Code {

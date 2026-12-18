@@ -95,14 +95,14 @@ func (h *PriorityHint) Apply(p Priority, valid bool) {
 	}
 }
 
-// PriorityWindow keeps the last update for each client bidirectional stream
-// that can still arrive. The zero value disables priority buffering.
-type PriorityWindow struct {
-	slots []prioritySlot
+// RequestWindow tracks client bidirectional IDs that can still arrive and
+// their optional priority hints. The zero value disables tracking.
+type RequestWindow struct {
+	slots []requestSlot
 	next  q.StreamID
 }
 
-type prioritySlot struct {
+type requestSlot struct {
 	id   q.StreamID
 	hint PriorityHint
 
@@ -111,24 +111,24 @@ type prioritySlot struct {
 	head, next uint16
 }
 
-// NewPriorityWindow uses the server's fixed QUIC stream window. The binding
-// limits n to 4096, so all one-based links fit in uint16.
-func NewPriorityWindow(n int) PriorityWindow {
-	w := PriorityWindow{slots: make([]prioritySlot, n)}
+// NewRequestWindow uses the fixed QUIC stream window. The binding limits
+// n to 4096, so all one-based links fit in uint16.
+func NewRequestWindow(n int) RequestWindow {
+	w := RequestWindow{slots: make([]requestSlot, n)}
 	for i := range w.slots {
-		w.slots[i] = prioritySlot{id: w.next, head: uint16(i + 1)}
+		w.slots[i] = requestSlot{id: w.next, head: uint16(i + 1)}
 		w.next += 4
 	}
 	return w
 }
 
-func (w *PriorityWindow) bucket(id q.StreamID) *uint16 {
+func (w *RequestWindow) bucket(id q.StreamID) *uint16 {
 	return &w.slots[(id>>2)%q.StreamID(len(w.slots))].head
 }
 
 // Delayed IDs can share a bucket with later IDs one or more windows away.
 // Return the link to the matching slot so Bind can unlink it in one pass.
-func (w *PriorityWindow) find(id q.StreamID) *uint16 {
+func (w *RequestWindow) find(id q.StreamID) *uint16 {
 	if id >= w.next || id&3 != 0 {
 		return nil
 	}
@@ -142,8 +142,14 @@ func (w *PriorityWindow) find(id q.StreamID) *uint16 {
 	return nil
 }
 
+// Bound reports whether this ID has been introduced, even after retirement.
+// A delayed lower ID retains its slot until it arrives.
+func (w *RequestWindow) Bound(id q.StreamID) bool {
+	return id&3 == 0 && id < w.next && w.find(id) == nil
+}
+
 // Pending borrows the hint until Bind. A miss leaves live-stream lookup to the caller.
-func (w *PriorityWindow) Pending(id q.StreamID) *PriorityHint {
+func (w *RequestWindow) Pending(id q.StreamID) *PriorityHint {
 	link := w.find(id)
 	if link == nil {
 		return nil
@@ -152,7 +158,7 @@ func (w *PriorityWindow) Pending(id q.StreamID) *PriorityHint {
 }
 
 // Bind replaces only this ID with the next one QUIC can make available.
-func (w *PriorityWindow) Bind(id q.StreamID) PriorityHint {
+func (w *RequestWindow) Bind(id q.StreamID) PriorityHint {
 	link := w.find(id)
 	if link == nil {
 		return PriorityHint{Priority: DefaultPriority()}

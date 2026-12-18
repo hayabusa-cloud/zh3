@@ -110,17 +110,22 @@ func (s *stream) associate(p []byte) (int, Code) {
 	if id&3 != 0 {
 		return n, IDError
 	}
+	c := s.c
 	s.kind, s.sessionID = early, q.StreamID(id)
-	if s.c.excluded(s.sessionID) {
+	if c.excluded(s.sessionID) {
 		s.cancel(Code(wt.Rejected))
 		return n, 0
 	}
-	if s.c.sessionFor(id) == nil {
-		s.pause = waitSession
-		s.boundEarlyWait()
+	if c.sessionFor(id) != nil {
+		return n, s.attach()
+	}
+	if !c.sessionPending(s.sessionID, c.find(s.sessionID)) {
+		s.cancel(Code(wt.Gone))
 		return n, 0
 	}
-	return n, s.attach()
+	s.pause = waitSession
+	s.boundEarlyWait()
+	return n, 0
 }
 
 func (s *stream) attach() Code {

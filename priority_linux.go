@@ -63,7 +63,7 @@ func (c *Conn) updatePriority(p []byte) Code {
 		return IDError
 	}
 	id := q.StreamID(v)
-	hint := c.hints.Pending(id)
+	hint := c.requests.Pending(id)
 	if hint == nil {
 		s := c.find(id)
 		if s == nil {

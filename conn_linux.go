@@ -17,8 +17,8 @@ import (
 type Settings = wire.Settings
 
 type protocol struct {
-	hints wire.PriorityWindow
-	fifo  bool
+	requests wire.RequestWindow
+	fifo     bool
 	sessionState
 	children                        int
 	settingsWritten, controlBlocked bool
@@ -115,8 +115,11 @@ func (c *Conn) track(t time.Time) {
 
 func (c *Conn) setup() {
 	n := c.b.opts.Streams
-	if c.config.Priorities && c.config.Server {
-		c.hints = wire.NewPriorityWindow(n)
+	if c.config.Server && (c.config.Priorities || c.config.WebTransport != nil) {
+		c.requests = wire.NewRequestWindow(n)
+	} else if c.config.WebTransport != nil {
+		// A client opens its own bidirectional streams in ID order.
+		c.requests = wire.NewRequestWindow(1)
 	}
 	slots := 3 + 2*n
 	if w := c.config.WebTransport; w != nil {
@@ -181,7 +184,7 @@ func (s *stream) mark() {
 
 func (s *stream) bind(c *Conn, id q.StreamID, kind kind) error {
 	s.c, s.id, s.kind = c, id, kind
-	s.hint = c.hints.Bind(id)
+	s.hint = c.requests.Bind(id)
 	r, err := c.f.StreamReader(id)
 	if err != nil {
 		return err

@@ -13,7 +13,7 @@ import (
 )
 
 func TestPriorityWindow(t *testing.T) {
-	var disabled wire.PriorityWindow
+	var disabled wire.RequestWindow
 	if disabled.Pending(0) != nil {
 		t.Fatal("disabled window accepted a hint")
 	}
@@ -22,7 +22,7 @@ func TestPriorityWindow(t *testing.T) {
 		t.Fatal(p)
 	}
 
-	w := wire.NewPriorityWindow(1)
+	w := wire.NewRequestWindow(1)
 	if p := w.Bind(0); p != initial {
 		t.Fatal(p)
 	}
@@ -42,7 +42,7 @@ func TestPriorityWindow(t *testing.T) {
 func TestPriorityTarget(t *testing.T) {
 	for _, early := range []bool{true, false} {
 		for _, valid := range []bool{true, false} {
-			w := wire.NewPriorityWindow(1)
+			w := wire.NewRequestWindow(1)
 			var live wire.PriorityHint
 			h := w.Pending(0)
 			if !early {
@@ -69,7 +69,7 @@ func TestPriorityTarget(t *testing.T) {
 }
 
 func TestPriorityWindowCollisions(t *testing.T) {
-	w := wire.NewPriorityWindow(3)
+	w := wire.NewRequestWindow(3)
 	// Leave 0, 12 and 24 pending in the same bucket.
 	for _, id := range []q.StreamID{4, 8, 16, 20} {
 		w.Bind(id)
@@ -91,7 +91,7 @@ func TestPriorityWindowCollisions(t *testing.T) {
 }
 
 func TestPriorityWindowReordered(t *testing.T) {
-	w := wire.NewPriorityWindow(2)
+	w := wire.NewRequestWindow(2)
 	// Leave 0 pending while the other slot turns over repeatedly.
 	w.Pending(0).Apply(wire.Priority{}, true)
 	for id := q.StreamID(4); id <= 32; id += 4 {
@@ -112,11 +112,29 @@ func TestPriorityWindowReordered(t *testing.T) {
 	}
 }
 
+func TestRequestWindowBound(t *testing.T) {
+	w := wire.NewRequestWindow(2)
+	// Introduce later streams while CONNECT 0 is still in flight.
+	for id := q.StreamID(4); id <= 32; id += 4 {
+		if w.Bound(id) || w.Bound(id+4) || w.Bound(0) {
+			t.Fatal("unseen ID reported as bound", id)
+		}
+		w.Bind(id)
+		if !w.Bound(id) || !w.Bound(4) || w.Bound(id+1) {
+			t.Fatal("lost binding history", id)
+		}
+	}
+	w.Bind(0)
+	if !w.Bound(0) || w.Bound(36) {
+		t.Fatal("delayed CONNECT")
+	}
+}
+
 func BenchmarkPriorityWindow(b *testing.B) {
 	for _, size := range []int{16, 4096} {
 		for _, order := range []string{"ordered", "delayed"} {
 			b.Run(strconv.Itoa(size)+"/"+order, func(b *testing.B) {
-				w := wire.NewPriorityWindow(size)
+				w := wire.NewRequestWindow(size)
 				p := wire.Priority{Urgency: 1, Incremental: true}
 				var id q.StreamID
 				if order == "delayed" {

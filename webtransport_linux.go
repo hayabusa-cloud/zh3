@@ -71,6 +71,18 @@ func (c *Conn) sessionFor(id uint64) *stream {
 	return nil
 }
 
+// A stream can precede CONNECT, its headers or the acceptance decision.
+// Once the ID has been bound and retired, no new CONNECT can use it.
+func (c *Conn) sessionPending(id q.StreamID, s *stream) bool {
+	if s == nil {
+		return !c.requests.Bound(id)
+	}
+	if s.cause != nil || s.stop != nil {
+		return false
+	}
+	return s.unclassifiedRequest() || s == c.parent && !s.accepted
+}
+
 // Only the pending parent owns the offer. Field validation bounds all
 // choices together by fieldLimit, including repeated list fields.
 func (c *Conn) offerProtocols(fields []Field) bool {
@@ -307,14 +319,17 @@ func (s *stream) peerClose(trailing bool) {
 	s.releaseSession(nil, binary.BigEndian.Uint32(v), reason)
 }
 
-func (c *Conn) incomingDatagram(id q.StreamID, p []byte) {
-	if s := c.sessionFor(uint64(id)); s != nil {
+func (c *Conn) incomingDatagram(id q.StreamID, s *stream, p []byte) {
+	if s != nil && s == c.liveSession() {
 		if fn := c.config.WebTransport.OnDatagram; fn != nil {
 			fn(s.session(), p[:len(p):len(p)])
 		}
 		return
 	}
-	if c.config.WebTransport == nil || c.excluded(id) || len(p) > len(c.early) || !c.earlyUntil.IsZero() {
+	if c.config.WebTransport == nil || c.excluded(id) || !c.sessionPending(id, s) {
+		return
+	}
+	if len(p) > len(c.early) || !c.earlyUntil.IsZero() {
 		return
 	}
 	c.earlyID = id
