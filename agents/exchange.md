@@ -1,31 +1,26 @@
 # Send an HTTP request or response
 
-After `OnOpen` succeeds, the client can call `c.Request(fields, done)`. Put pseudo-fields first and use lowercase field names. For a [GET without a body](../examples/loopback/main_linux.go), call `x.Finish(nil)` when `done` reports success. Check its return value.
+Put pseudo-fields first and use lowercase names. `Request` and `Headers` copy outgoing fields. Budget name and value bytes plus 32 bytes per field, up to 8 KiB per section or the peer’s lower `Settings.MaxFields`.
 
-## Retry a refused request
-
-If `Request` returns `iox.ErrWouldBlock`, it retains nothing. Call `w, err := c.WaitRequest(fn)`.
-
-| `err` | Next action |
-| --- | --- |
-| `nil` | Retry immediately. No callback will follow. |
-| `iox.ErrWouldBlock` | Wait for `fn`. Retry only if it receives nil. Use `w.Withdraw()` to cancel the wait. |
-| Other error | Handle it now. No callback will follow. |
-
-A wake reserves no capacity. Register again if the retry blocks.
+- **Client.** After `OnOpen` succeeds, call `x, err := c.Request(fields, done)`. On `iox.ErrWouldBlock`, [wait for a request slot](README.md#wait-for-a-request-slot). For a [GET without a body](../examples/loopback/main_linux.go), call `x.Finish(nil)` when `done` reports success.
+- **Server.** In `OnHeaders(x, fields, trailer)`, route only when `trailer` is false. Respond with `x.Headers(fields, done)`. Keep successful [CONNECT](connect.md) streams open.
 
 ## Complete one direction
 
-In the server’s initial `OnHeaders`, call `x.Headers(fields, done)`. When `done` reports success, [send the body](ready.md) and call `x.Finish` from the last successful send callback. For an empty response, finish directly from `done`.
+Check each return value. A refusal schedules no callback. Queue each subsequent command from the previous command’s callback after checking for success.
 
-A nil return admits a command. Its callback reports local progress. If a send returns `iox.ErrWouldBlock`, retry it when the pending command succeeds.
+1. After final headers, use [`x.Send` or `x.SendWhen`](ready.md) for each body chunk. Match the declared `content-length` when sending a body.
+2. For optional trailers, call `x.Headers` with permitted fields and no pseudo-fields.
+3. Call `x.Finish` after the last command succeeds, even for an empty body.
 
-Return the consumed byte count from `OnData`. After a short count, call `x.Resume()` when ready. A successful `OnEnd` completes only the receive direction.
+Send results count locally accepted body bytes even on error. Headers and FIN report zero.
 
-Use `x.Cancel()` or `x.SetDeadline` to stop one exchange. A pending send still reports its accepted byte count.
+With `Config.Priorities` enabled, clients can call `x.SetPriority`. [Retry a blocked update](README.md) in `Config.OnControlReady`.
 
-With `Config.Priorities` enabled, clients can call `x.SetPriority`. [Retry a blocked update](../README.md#retry-a-blocked-operation) in `Config.OnControlReady`.
+## Receive and cancel
 
-```sh
-GOWORK=off go test -count=1 -run '^Test(RequestWakeOrder|SharedWakeOrder|Multiplex|LargeBody|PriorityOrder|DeadlineDuringHeaders)$' .
-```
+Return the consumed prefix length from `OnData`. A short count pauses that stream. Call `x.Resume()` after the callback returns. A successful `OnEnd` completes only the receive direction.
+
+`x.Cancel()` stops both directions. `x.SetDeadline(t)` limits this exchange. A pending command still reports its result.
+
+[Check two concurrent responses](verification.md#http-exchanges). Pause one, let the other finish, then resume and verify the first body has no missing or repeated bytes.

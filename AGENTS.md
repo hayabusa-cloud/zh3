@@ -1,40 +1,33 @@
 # Using zh3
 
-`code.hybscloud.com/zh3` supports concurrent HTTP/3 requests and one WebTransport session per QUIC connection. The [loopback example](examples/loopback/main_linux.go) runs both peers on one `urex` event loop.
+`code.hybscloud.com/zh3` supports concurrent HTTP/3 requests and one WebTransport session per QUIC connection. One `urex` event loop drives QUIC and runs your callbacks.
 
 ## Caller guides
 
-| Task | Key rule |
-| --- | --- |
-| [Open or drain a connection](agents/connection.md) | A successful `BindFD` transfers the UDP socket to the runtime. |
-| [Send a request or response](agents/exchange.md) | Use `WaitRequest` for request capacity. Retry a busy send when the pending command succeeds. |
-| [Guard a response](agents/ready.md) | Use `SendWhen` if readiness can change during `GET /ready`. |
-| [Choose a CONNECT tunnel](agents/connect.md) | DATAGRAM capsules can travel on the stream without QUIC DATAGRAM negotiation. |
-| [Use WebTransport](agents/webtransport.md) | Open streams and send datagrams through the session passed to `OnSession`. |
+- [Connection setup and shutdown](agents/connection.md) · [HTTP requests and responses](agents/exchange.md)
+- [CONNECT tunnels](agents/connect.md) · [WebTransport sessions](agents/webtransport.md)
+- [Backpressure and retries](agents/README.md) · [Guarded responses](agents/ready.md)
 
 ## Ownership
 
-- Run operations and nonblocking callbacks on the `urex` owner. Return before polling again. Handles and stream IDs belong to one connection.
-- Copy borrowed bytes before retaining them or passing them to `Send`. Use `strings.Clone` for field names and values you keep. A short `OnData` count pauses delivery until `Resume`.
-- A refused `Send` retains nothing. If it returns nil, zh3 owns retries. Keep the input immutable until the result callback returns or, without one, until connection close.
+- Call zh3 on the goroutine driving `urex`. Keep callbacks nonblocking and return before polling again. Stream IDs are local to a connection.
+- Incoming fields, bytes and strings are borrowed for the callback. Copy bytes before retaining them or passing them to `Send`. Use `strings.Clone` for strings you keep.
+- A refused `Send` retains nothing. On a `nil` return, zh3 owns retries and invokes the supplied callback once. Keep the input unchanged until that callback returns or, without one, until connection close.
 
 ## Reason about one write
 
-`iox` distinguishes byte progress from the reason a write stopped. A `tempo` cursor tracks the remaining bytes. A `cove` condition checks permission before each attempt. Use `kont` to retain a suspended action. Advance it on the owner with `takt`. Use `sess` to track what the peer still owes after local acceptance.
+In the [`GET /ready` example](agents/ready.md), `iox` distinguishes partial progress from the reason a write stopped. A `tempo` cursor tracks the remaining body bytes. A `cove` condition checks readiness before each attempt.
 
-For complex protocols, use [Koto](https://code.hybscloud.com/Koto) as an intermediate representation to check each endpoint and generate Go for supported operations.
+Use `kont` for a suspended action that can resume at most once. Advance it on the event loop with `takt`. Model each peer’s next send or receive with `sess`.
+
+For complex protocols, use [Koto](https://code.hybscloud.com/Koto) as an intermediate representation to reason about both endpoints and compile supported operations to Go.
 
 ## Verify
 
-Run checks from the module root with Go 1.27+, Linux 6.18+, UDP loopback and `io_uring`.
+From the zh3 checkout, run the [loopback example](examples/loopback/main_linux.go) with Go 1.27+, Linux 6.18+, UDP loopback and `io_uring`. Default arm64 builds require FEAT_LSE2.
 
 ```sh
-export GOWORK=off
-go mod tidy -diff
-go vet ./...
-go test -count=1 -timeout=120s ./...
-go test -race -count=1 -timeout=120s ./...
-go run ./examples/loopback
+GOWORK=off go run ./examples/loopback
 ```
 
-Expect `GET /ready 200 ready` and `WebTransport session established`. See [benchmarks](benchmarks.md) for measurement settings.
+Expect `GET /ready 200 ready` and `WebTransport session established`. For changes to zh3 itself, see [verification](agents/verification.md).
