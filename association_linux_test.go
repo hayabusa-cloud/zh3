@@ -5,6 +5,7 @@
 package zh3_test
 
 import (
+	"strings"
 	"testing"
 
 	"code.hybscloud.com/urex"
@@ -143,6 +144,162 @@ func TestInterruptedConnect(t *testing.T) {
 			if ended != admitted {
 				t.Fatal("CONNECT end", ended, "admission", admitted)
 			}
+		})
+	}
+}
+
+func TestConnectAfterFIN(t *testing.T) {
+	reset := q.StreamResetError{Code: uint64(zh3.RequestCancelled)}
+	for _, tc := range []struct {
+		name    string
+		partial bool
+		wantErr error
+	}{
+		{name: "clean FIN"},
+		{name: "reset before reply", wantErr: reset},
+		{name: "reset during reply", partial: true, wantErr: reset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parent zh3.Exchange
+			var writer q.StreamWriter
+			var ended, completed, published bool
+			done := func(_ zh3.Exchange, n int, err error) {
+				if completed || n != 0 || err != tc.wantErr {
+					t.Error("unexpected reply result", n, err)
+				}
+				completed = true
+			}
+			rt, c, f := associationPeer(t, zh3.Config{
+				WebTransport: &webtransport.Handler{
+					Allow:     func(string, string) bool { return true },
+					OnSession: func(webtransport.Session) { published = true },
+				},
+				OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+					parent = x
+					if tc.partial {
+						// Force the reply past the writer's 4096-byte window.
+						fields := []zh3.Field{ok[0], {Name: "x-pad", Value: strings.Repeat("z", 4096)}}
+						check(t, x.Headers(fields, done))
+					}
+					if tc.wantErr != nil {
+						// Reset before the client processes the ACK for FIN.
+						check(t, writer.ResetWrite(reset.Code))
+					}
+				},
+				OnEnd: func(_ zh3.Exchange, err error) {
+					if ended || err != tc.wantErr {
+						t.Error("unexpected CONNECT end", err)
+					}
+					ended = true
+				},
+			}, func(q.StreamReader) {})
+			peerSettings(t, rt, c, f)
+			req, writer := connectFIN(t, f)
+			if !tc.partial {
+				pump(t, rt, func() bool {
+					return req.SendState == q.StreamSendDataRecvd || req.SendState == q.StreamSendResetRecvd
+				})
+				err := parent.Headers(ok[:1], done)
+				if tc.wantErr == nil {
+					check(t, err)
+				} else if err != zh3.ErrClosed {
+					t.Error("reply after reset", err)
+				}
+			}
+			pump(t, rt, func() bool { return ended })
+			if published != (tc.wantErr == nil) || completed != (tc.partial || tc.wantErr == nil) {
+				t.Fatal("session", published, "reply completion", completed)
+			}
+		})
+	}
+}
+
+func connectFIN(t *testing.T, f *q.ApplicationFlight) (*q.Stream, q.StreamWriter) {
+	t.Helper()
+	req, err := f.OpenStream()
+	check(t, err)
+	w, err := f.StreamWriter(req.ID)
+	check(t, err)
+	// Leave a DATAGRAM capsule unread when FIN fixes the final size.
+	_, err = w.Write(append(requestHeaders(t, connect), 0, 2, 0, 0))
+	check(t, err)
+	check(t, w.CloseWrite())
+	return req, w
+}
+
+func TestSessionReservationAfterReset(t *testing.T) {
+	reset := q.StreamResetError{Code: uint64(zh3.RequestCancelled)}
+	for _, kind := range []string{"CONNECT", "child", "datagram"} {
+		t.Run(kind, func(t *testing.T) {
+			var writer q.StreamWriter
+			var session webtransport.Session
+			var payload string
+			var ended, gone bool
+			rt, c, f := associationPeer(t, zh3.Config{
+				WebTransport: &webtransport.Handler{
+					Allow: func(string, string) bool { return true },
+					OnSession: func(s webtransport.Session) {
+						if s.ID() != 4 || session.ID() != 0 {
+							t.Fatal("unexpected session", s.ID())
+						}
+						session = s
+					},
+					OnDatagram: func(_ webtransport.Session, p []byte) { payload += string(p) },
+				},
+				OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+					if x.ID() == 0 {
+						check(t, writer.ResetWrite(reset.Code))
+						return
+					}
+					check(t, x.Headers(accept, nil))
+				},
+				OnEnd: func(x zh3.Exchange, err error) {
+					if x.ID() != 0 {
+						return
+					}
+					if ended || err != reset {
+						t.Error("unexpected CONNECT end", err)
+					}
+					ended = true
+				},
+			}, func(r q.StreamReader) {
+				if r.ID() == 4 && kind == "child" {
+					_, _, err := r.Peek()
+					if err != (q.StreamResetError{Code: wt.Gone}) {
+						t.Fatal("child reply", err)
+					}
+					gone = true
+				}
+			})
+			peerSettings(t, rt, c, f)
+			if kind == "datagram" {
+				check(t, f.QueueDatagram([]byte("\x00old")))
+			}
+			req, writer := connectFIN(t, f)
+			pump(t, rt, func() bool { return req.SendState == q.StreamSendResetRecvd })
+
+			// Leave the original reply pending. Only the next input can expose the reset.
+			if kind == "datagram" {
+				check(t, f.QueueDatagram([]byte("\x01next")))
+				pump(t, rt, func() bool { return ended })
+			}
+			next, err := f.OpenStream()
+			check(t, err)
+			if kind == "child" {
+				if !f.SendStream(next.ID, 0, wt.Prefix(nil, 0, false), true) {
+					t.Fatal("child refused")
+				}
+				pump(t, rt, func() bool { return ended && gone })
+				return
+			}
+			if !f.SendStream(next.ID, 0, requestHeaders(t, connect), false) {
+				t.Fatal("CONNECT refused")
+			}
+			pump(t, rt, func() bool { return ended && session.ID() == 4 })
+			if kind == "datagram" && payload != "next" {
+				t.Fatal("early datagram", payload)
+			}
+			check(t, session.Datagram([]byte("live")))
 		})
 	}
 }

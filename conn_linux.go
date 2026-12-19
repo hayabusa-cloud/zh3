@@ -252,6 +252,11 @@ func (c *Conn) visit() {
 	if c.cause != nil {
 		return
 	}
+	// Consuming HEADERS can expose a reset. A later reset can also replace
+	// unread DATA after FIN without another wake before the reply resumes.
+	if s.pause == waitSettings || s.pause == waitConnect {
+		s.cancelIfReset()
+	}
 	if s.cause != nil {
 		s.shutdown(s.cause)
 	} else {

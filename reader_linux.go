@@ -92,20 +92,26 @@ func (s *stream) receive() {
 	if s.pause == flowing {
 		s.read = true
 		s.mark()
-	} else if s.pause == waitSettings || s.pause == waitConnect && s.connect == wtConnect {
-		// Consuming HEADERS can reach the end of a reliable reset prefix.
-		s.cancelIfReset()
 	}
 }
 
-// A paused CONNECT can still finish cleanly or have readable bytes before
-// its final size. Only a reset at the current cursor revokes admission.
+// Only a pending server WebTransport request can lose its reservation here.
+// A clean FIN or unread reliable prefix still permits a response.
 func (s *stream) cancelIfReset() bool {
+	if s.awaiting == 0 && (s.pause != waitConnect || s.connect != wtConnect) {
+		return false
+	}
+	if _, known := s.reader.FinalSize(); !known {
+		return false
+	}
 	_, _, err := s.reader.Peek()
 	if _, reset := err.(q.StreamResetError); !reset {
 		return false
 	}
 	s.cancel(err)
+	// Release the reservation now. The queued visit still owns the
+	// exchange callbacks, even if a new CONNECT takes its place.
+	s.releaseSession(err, 0, "")
 	return true
 }
 
@@ -410,7 +416,7 @@ func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 		if !c.negotiated() || h.scheme != "https" {
 			return MessageError
 		}
-		if c.parent != nil {
+		if c.parent != nil && !c.parent.cancelIfReset() {
 			return RequestRejected
 		}
 	}

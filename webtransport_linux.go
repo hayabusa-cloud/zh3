@@ -73,12 +73,12 @@ func (c *Conn) sessionFor(id uint64) *stream {
 }
 
 // Only a server can receive an association before the CONNECT stream.
-// A client awaiting a response already owns the request slot.
+// Recheck an existing request before reserving or retaining early input.
 func (c *Conn) sessionPending(id q.StreamID, s *stream) bool {
 	if s == nil {
 		return c.config.Server && !c.requests.Bound(id)
 	}
-	if s.cause != nil || s.stop != nil {
+	if s.cause != nil || s.stop != nil || s.cancelIfReset() {
 		return false
 	}
 	return s.unclassifiedRequest() || s == c.parent && !s.accepted
@@ -167,12 +167,15 @@ func (s *stream) releaseSession(err error, code uint32, reason string) {
 	}
 	c.parent = nil
 	c.offers = c.offers[:0]
+	if !s.accepted {
+		// Only a published session can own active children or opening waits.
+		c.discardPending(s.id)
+		return
+	}
 	s.retireChildren()
-	if s.accepted {
-		s.accepted = false
-		if fn := c.config.WebTransport.OnClose; fn != nil {
-			fn(s.session(), code, reason, err)
-		}
+	s.accepted = false
+	if fn := c.config.WebTransport.OnClose; fn != nil {
+		fn(s.session(), code, reason, err)
 	}
 }
 
@@ -349,7 +352,12 @@ func (c *Conn) incomingDatagram(id q.StreamID, s *stream, p []byte) {
 	if c.config.WebTransport == nil || c.excluded(id) || !c.sessionPending(id, s) {
 		return
 	}
-	if len(p) > len(c.early) || !c.earlyUntil.IsZero() {
+	if len(p) > len(c.early) {
+		return
+	}
+	// The first datagram can predate SETTINGS and the parent. Keep it
+	// only while its request can still establish a session.
+	if !c.earlyUntil.IsZero() && (c.earlyID == id || c.sessionPending(c.earlyID, c.find(c.earlyID))) {
 		return
 	}
 	c.earlyID = id

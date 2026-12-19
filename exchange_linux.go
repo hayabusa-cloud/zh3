@@ -183,6 +183,9 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 	if s.tunnel || s.connect == wtConnect && !s.c.config.Server {
 		return ErrState
 	}
+	if s.connect == wtConnect && s.cancelIfReset() {
+		return ErrClosed
+	}
 	next := s.out
 	h, code := next.headers(fields, s.fieldContext(!s.c.config.Server))
 	if code != 0 {
