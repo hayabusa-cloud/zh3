@@ -70,12 +70,17 @@ func (t transport) OnStopSending(_ *q.ConnState, id q.StreamID, code uint64) {
 		return
 	}
 	if s != nil && s.cause == nil && s.stop == nil {
-		// A stopped writer rules out a pending session. Release its early
-		// input before recording the stop, keeping the HTTP reader open.
-		if t.config.WebTransport != nil && id&3 == 0 && t.sessionPending(id, s) {
+		pending := t.config.WebTransport != nil && id&3 == 0 && t.sessionPending(id, s)
+		s.stop = Code(code)
+		if pending {
+			// A stopped server reply ends admission. A client can still
+			// receive an HTTP refusal on the same stream.
+			if t.config.Server && t.parent == s {
+				s.cancel(s.stop)
+				return
+			}
 			t.discardPending(id)
 		}
-		s.stop = Code(code)
 		s.mark()
 	}
 }

@@ -304,6 +304,52 @@ func TestSessionReservationAfterReset(t *testing.T) {
 	}
 }
 
+func TestSessionReservationAfterStop(t *testing.T) {
+	var pending, ended bool
+	var session webtransport.Session
+	rt, c, f := associationPeer(t, zh3.Config{
+		WebTransport: &webtransport.Handler{
+			Allow:     func(string, string) bool { return true },
+			OnSession: func(s webtransport.Session) { session = s },
+		},
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			if x.ID() == 0 {
+				pending = true
+				return
+			}
+			check(t, x.Headers(accept, nil))
+		},
+		OnEnd: func(x zh3.Exchange, err error) {
+			if x.ID() == 0 {
+				if ended || err != zh3.RequestCancelled {
+					t.Error("stopped CONNECT end", err)
+				}
+				ended = true
+			}
+		},
+	}, func(r q.StreamReader) {
+		if r.ID() == 4 {
+			_, _, err := r.Peek()
+			check(t, err)
+		}
+	})
+	peerSettings(t, rt, c, f)
+	send := func() {
+		st, err := f.OpenStream()
+		check(t, err)
+		if !f.SendStream(st.ID, 0, requestHeaders(t, connect), false) {
+			t.Fatal("CONNECT refused")
+		}
+	}
+	send()
+	pump(t, rt, func() bool { return pending })
+	// Queue both events before the server gets another owner visit.
+	check(t, f.StopRead(0, uint64(zh3.RequestCancelled)))
+	send()
+	pump(t, rt, func() bool { return ended && session.ID() == 4 })
+	check(t, session.Datagram([]byte("live")))
+}
+
 // Use a raw QUIC client to control the order of request, SETTINGS and reset.
 func associationPeer(t *testing.T, serverConfig zh3.Config, readable func(q.StreamReader)) (*urex.Runtime, *zh3.Conn, *q.ApplicationFlight) {
 	t.Helper()

@@ -227,6 +227,58 @@ func TestCapsuleHandshake(t *testing.T) {
 	pump(t, rt, func() bool { return published == 2 })
 }
 
+func TestCancelPendingConnect(t *testing.T) {
+	rt, b := host(t, zh3.Options{Connections: 2, Streams: 3})
+	cfg := credentials(t)
+	server, err := b.Prepare(zh3.Config{
+		Server: true, TLS: cfg,
+		WebTransport: &wt.Handler{Allow: func(string, string) bool { return true }},
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			check(t, x.Headers(accept, nil))
+		},
+	})
+	check(t, err)
+	_, err = b.Accept(server)
+	check(t, err)
+
+	var result, ended, ready bool
+	client, err := b.Prepare(zh3.Config{
+		TLS: cfg,
+		WebTransport: &wt.Handler{OnSession: func(s wt.Session) {
+			if s.ID() != 4 || ready {
+				t.Fatal("unexpected session", s.ID())
+			}
+			ready = true
+		}},
+		OnSettings: func(c *zh3.Conn, _ zh3.Settings) {
+			first, err := c.Request(connect[:6], func(_ zh3.Exchange, n int, err error) {
+				if result || n != 0 || err != zh3.RequestCancelled {
+					t.Error("canceled CONNECT result", n, err)
+				}
+				result = true
+			})
+			check(t, err)
+			first.Cancel()
+			// The old receive end must leave the new protocol offer intact.
+			_, err = c.Request(connect, nil)
+			check(t, err)
+		},
+		OnEnd: func(x zh3.Exchange, err error) {
+			if x.ID() == 0 {
+				if ended || err != zh3.RequestCancelled {
+					t.Error("canceled CONNECT end", err)
+				}
+				ended = true
+			}
+		},
+	})
+	check(t, err)
+	_, err = b.Dial(b.LocalAddr(), client)
+	check(t, err)
+	check(t, rt.Start(t.Context()))
+	pump(t, rt, func() bool { return result && ended && ready })
+}
+
 // The refusal fits the server's writer but spans multiple QUIC packets.
 // STOP_SENDING can reach the client before it finishes decoding HEADERS.
 func TestStoppedConnect(t *testing.T) {

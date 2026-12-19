@@ -306,6 +306,11 @@ func (x Exchange) SetDeadline(t time.Time) {
 func (s *stream) cancel(err error) {
 	if s.cause == nil {
 		s.cause = err
+		// A canceled CONNECT cannot publish a session. Release its slot
+		// before the next admission, keeping callbacks on the queued visit.
+		if s.c.parent == s && !s.accepted {
+			s.releaseSession(err, 0, "")
+		}
 		s.mark()
 	}
 }

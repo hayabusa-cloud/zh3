@@ -109,9 +109,6 @@ func (s *stream) cancelIfReset() bool {
 		return false
 	}
 	s.cancel(err)
-	// Release the reservation now. The queued visit still owns the
-	// exchange callbacks, even if a new CONNECT takes its place.
-	s.releaseSession(err, 0, "")
 	return true
 }
 
