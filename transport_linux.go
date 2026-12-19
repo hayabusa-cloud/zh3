@@ -37,6 +37,24 @@ func (t transport) OnStream(_ *q.ConnState, id q.StreamID) {
 // Reader mode handles data and reset delivery.
 func (transport) OnStreamData(*q.ConnState, q.StreamID, []byte, bool) {}
 func (transport) OnStreamReset(*q.ConnState, q.StreamID, uint64)      {}
+
+// A reset can replace buffered input without another readable notification.
+// After SETTINGS only the pending parent can be waiting for a WebTransport reply.
+func (t transport) OnReceiveFinalSize(_ *q.ConnState, id q.StreamID, _ uint64) {
+	if t.cause != nil || !t.config.Server || t.config.WebTransport == nil || id&3 != 0 {
+		return
+	}
+	if !t.settings {
+		if s := t.find(id); s != nil && s.pause == waitSettings {
+			s.cancelIfReset()
+		}
+		return
+	}
+	if s := t.parent; s != nil && s.id == id && s.pause == waitConnect {
+		s.cancelIfReset()
+	}
+}
+
 func (t transport) OnStopSending(_ *q.ConnState, id q.StreamID, code uint64) {
 	if t.cause != nil {
 		return

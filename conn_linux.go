@@ -230,7 +230,8 @@ func (c *Conn) visit() {
 			return
 		}
 	}
-	if s.awaiting > 0 && s.pause == flowing && s.cause == nil {
+	// SETTINGS and a peer reset can arrive before the same owner visit.
+	if s.awaiting > 0 && s.pause == flowing && s.cause == nil && !s.cancelIfReset() {
 		s.deadline = time.Time{}
 		n := s.awaiting
 		s.awaiting = 0

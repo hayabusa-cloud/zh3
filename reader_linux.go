@@ -92,7 +92,21 @@ func (s *stream) receive() {
 	if s.pause == flowing {
 		s.read = true
 		s.mark()
+	} else if s.pause == waitSettings || s.pause == waitConnect && s.connect == wtConnect {
+		// Consuming HEADERS can reach the end of a reliable reset prefix.
+		s.cancelIfReset()
 	}
+}
+
+// A paused CONNECT can still finish cleanly or have readable bytes before
+// its final size. Only a reset at the current cursor revokes admission.
+func (s *stream) cancelIfReset() bool {
+	_, _, err := s.reader.Peek()
+	if _, reset := err.(q.StreamResetError); !reset {
+		return false
+	}
+	s.cancel(err)
+	return true
 }
 
 func (s *stream) reject(code Code) {
@@ -377,8 +391,14 @@ func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 		return MessageError
 	}
 	mode := c.connectMode(h)
-	if code := h.checkCapsules(mode.capsules()); code != 0 {
+	capsules := mode.capsules()
+	if code := h.checkCapsules(capsules); code != 0 {
 		return code
+	}
+	// A stopped reply cannot accept a tunnel, even with SETTINGS pending.
+	if capsules && s.stop != nil {
+		s.cancel(s.stop)
+		return 0
 	}
 	if mode == wtConnect {
 		if !c.settings && c.config.WebTransport != nil {
@@ -394,11 +414,7 @@ func (s *stream) admitRequest(h section, fields []Field, size int) Code {
 			return RequestRejected
 		}
 	}
-	if mode.capsules() {
-		if s.stop != nil {
-			s.cancel(s.stop)
-			return 0
-		}
+	if capsules {
 		s.pause = waitConnect
 	}
 	s.requestInfo(&h, mode, fields)
