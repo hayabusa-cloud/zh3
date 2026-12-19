@@ -15,19 +15,31 @@ import (
 	q "code.hybscloud.com/zqic"
 )
 
+type pendingAction uint8
+
+const (
+	completePrefix pendingAction = iota
+	resetRequest
+	stopBeforeChild
+	stopAfterChild
+)
+
 func TestCancelPendingAssociation(t *testing.T) {
 	for _, tc := range []struct {
-		name                    string
-		prefix                  []byte
-		cancel, datagram, admit bool
+		name            string
+		prefix          []byte
+		action          pendingAction
+		datagram, admit bool
 	}{
-		{name: "reset", prefix: requestHeaders(t, connect), cancel: true},
+		{name: "reset", prefix: requestHeaders(t, connect), action: resetRequest},
+		{name: "stop before child", prefix: requestHeaders(t, connect), action: stopBeforeChild},
+		{name: "stop after child", prefix: requestHeaders(t, connect), action: stopAfterChild},
 		{name: "GET", prefix: requestHeaders(t, get), admit: true},
 		{name: "GET with datagram", prefix: requestHeaders(t, get), datagram: true},
 		{name: "data stream", prefix: q.AppendVarint(nil, wt.Bidi)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := pendingAssociation(t, tc.prefix, tc.cancel, tc.datagram); got != tc.admit {
+			if got := pendingAssociation(t, tc.prefix, tc.action, tc.datagram); got != tc.admit {
 				t.Fatalf("request admission = %t, want %t", got, tc.admit)
 			}
 		})
@@ -46,7 +58,7 @@ func requestHeaders(t *testing.T, fields []zh3.Field) []byte {
 
 // Use QUIC directly so the child can arrive before stream 0 is classified.
 // Return whether the server admitted the request on stream 0.
-func pendingAssociation(t *testing.T, h []byte, cancel, withDatagram bool) bool {
+func pendingAssociation(t *testing.T, h []byte, action pendingAction, withDatagram bool) bool {
 	t.Helper()
 	peer, err := q.NewService(q.ServiceConfig{EndpointConfig: q.EndpointConfig{Capacity: 1, LocalCIDLength: 8}})
 	check(t, err)
@@ -57,13 +69,16 @@ func pendingAssociation(t *testing.T, h []byte, cancel, withDatagram bool) bool 
 	server, err := b.Prepare(zh3.Config{
 		Server: true, TLS: cfg, WebTransport: &webtransport.Handler{},
 		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
-			switch x.ID() {
-			case 0:
+			if x.ID() == 0 {
 				admitted = true
-			case 8:
-				barrier = true
-			default:
+			} else if x.ID() != 8 {
 				t.Fatal("unexpected request", x.ID())
+			}
+		},
+		OnEnd: func(x zh3.Exchange, err error) {
+			if x.ID() == 8 {
+				check(t, err)
+				barrier = true
 			}
 		},
 	})
@@ -111,36 +126,54 @@ func pendingAssociation(t *testing.T, h []byte, cancel, withDatagram bool) bool 
 	}
 	pump(t, rt, func() bool { _, ok := c.PeerSettings(); return ok })
 
-	open := func(p []byte) (*q.Stream, q.StreamWriter) {
+	open := func() (*q.Stream, q.StreamWriter) {
 		stream, err := f.OpenStream()
 		check(t, err)
 		w, err := f.StreamWriter(stream.ID)
 		check(t, err)
-		_, err = w.Write(p)
-		check(t, err)
 		return stream, w
 	}
-	_, parent := open(h[:len(h)-1])
+	write := func(w q.StreamWriter, p []byte) {
+		_, err := w.Write(p)
+		check(t, err)
+	}
+	_, parent := open()
+	write(parent, h[:len(h)-1])
 	if withDatagram {
 		check(t, f.QueueDatagram([]byte{0})) // Quarter Stream ID 0, empty payload.
 	}
-	prefix := wt.Prefix(nil, uint64(parent.ID()), false)
-	child, w := open(prefix)
-	check(t, w.RequireReliablePrefix(uint64(len(prefix))))
-	check(t, w.CloseWrite())
+	child, w := open()
+	associate := func() {
+		prefix := wt.Prefix(nil, uint64(parent.ID()), false)
+		write(w, prefix)
+		check(t, w.RequireReliablePrefix(uint64(len(prefix))))
+		check(t, w.CloseWrite())
+	}
+	stop := func() { check(t, f.StopRead(parent.ID(), uint64(zh3.RequestCancelled))) }
+	if action == stopBeforeChild {
+		stop()
+	} else {
+		associate()
+	}
 
-	// GET 8 must leave stream 4 waiting for the decision on stream 0.
-	_, request := open(requestHeaders(t, get))
+	// Wait for GET 8 to end. Its headers can arrive between the visits
+	// that read the stream type and the session ID on stream 4.
+	_, request := open()
+	write(request, requestHeaders(t, get))
 	check(t, request.CloseWrite())
 	pump(t, rt, func() bool { return barrier })
 	if reset || rejected || admitted {
 		t.Fatal("resolved an incomplete prefix")
 	}
-	if cancel {
+	switch action {
+	case resetRequest:
 		check(t, parent.ResetWrite(uint64(zh3.RequestCancelled)))
-	} else {
-		_, err = parent.Write(h[len(h)-1:])
-		check(t, err)
+	case stopBeforeChild:
+		associate()
+	case stopAfterChild:
+		stop()
+	case completePrefix:
+		write(parent, h[len(h)-1:])
 	}
 	pump(t, rt, func() bool { return reset && (!withDatagram || rejected) })
 	if !child.ReliableSizeKnown || child.ReliableSize != 0 || child.FinalSize != 0 {

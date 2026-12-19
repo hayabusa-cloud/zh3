@@ -52,6 +52,11 @@ func (t transport) OnStopSending(_ *q.ConnState, id q.StreamID, code uint64) {
 		return
 	}
 	if s != nil && s.cause == nil && s.stop == nil {
+		// A stopped writer rules out a pending session. Release its early
+		// input before recording the stop, keeping the HTTP reader open.
+		if t.config.WebTransport != nil && id&3 == 0 && t.sessionPending(id, s) {
+			t.discardPending(id)
+		}
 		s.stop = Code(code)
 		s.mark()
 	}
