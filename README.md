@@ -303,7 +303,9 @@ available, next, err := sess.Advance(ep, pending)
 - If `err` is [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` is the original `pending`. Save it with `x` and `ep`, then return without calling `x.Headers`. Once `sess.Send[bool]` succeeds on `checker`, notify the urex event loop and retry `sess.Advance(ep, pending)` there.
 - If `err` is `nil`, the receive is complete. `available` holds the result and `next` is `nil`.
 
-The client can finish sending the request while the check is pending. On the server, `OnEnd(x, nil)` signals that the request has arrived in full. You can still send the response. If you abandon the check, call `pending.Discard()` on the event loop and consume any late result before reusing the pair.
+The client can finish sending the request while the check is pending. On the server, `OnEnd(x, nil)` signals that the request has arrived in full. You can still send the response.
+
+If you abandon the check, call `pending.Discard()` on the event loop. This ends only the local wait. If the exchange is still open and you haven’t queued final headers, send `503` with `finish` as the callback to `x.Headers` or call `x.Cancel()`. Consume any late result before reusing the pair.
 
 A positive result can arrive after the service starts draining. Update the [readiness state](https://pkg.go.dev/code.hybscloud.com/tempo) with `state = state.Step(event)` when the result arrives and when draining begins. Define `state.Observe()` to return true only if the check passed and the service still accepts work.
 

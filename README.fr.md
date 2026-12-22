@@ -303,7 +303,9 @@ available, next, err := sess.Advance(ep, pending)
 - Si `err` vaut [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` désigne le même objet que `pending`. Conservez-le avec `x` et `ep`, puis quittez le gestionnaire sans appeler `x.Headers`. Une fois l’envoi `sess.Send[bool]` réussi sur `checker`, avertissez la boucle d’événements urex et relancez `sess.Advance(ep, pending)` dans cette boucle.
 - Si `err` vaut `nil`, la réception est terminée. `available` contient le résultat et `next` vaut `nil`.
 
-Le client peut finir d’envoyer la requête pendant la vérification. Côté serveur, `OnEnd(x, nil)` indique que la requête a été reçue en entier. Vous pouvez encore envoyer la réponse. Si vous abandonnez la vérification, appelez `pending.Discard()` dans la boucle d’événements et consommez tout résultat tardif avant de réutiliser la paire.
+Le client peut finir d’envoyer la requête pendant la vérification. Côté serveur, `OnEnd(x, nil)` indique que la requête a été reçue en entier. Vous pouvez encore envoyer la réponse.
+
+Si vous abandonnez la vérification, appelez `pending.Discard()` dans la boucle d’événements. Cet appel met fin uniquement à l’attente locale. Si l’échange est encore ouvert et que vous n’avez pas encore mis en file d’attente les en-têtes de la réponse finale, envoyez `503` en passant `finish` comme fonction de rappel à `x.Headers` ou appelez `x.Cancel()`. Consommez tout résultat tardif avant de réutiliser la paire.
 
 Un résultat positif peut arriver après que le service a cessé d’accepter de nouvelles requêtes. Mettez à jour son [état de disponibilité](https://pkg.go.dev/code.hybscloud.com/tempo) avec `state = state.Step(event)` lorsque le résultat arrive et lorsque le service cesse d’accepter de nouvelles requêtes. Définissez `state.Observe()` de sorte qu’elle ne renvoie vrai que si la vérification est positive et que le service accepte toujours de nouvelles requêtes.
 

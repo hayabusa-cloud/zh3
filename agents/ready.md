@@ -8,7 +8,9 @@ Skip this step if the handler already knows the answer. For an in-process check,
 
 1. In the initial `OnHeaders`, start the receive with `_, pending := takt.Step(kont.ExprPerform(sess.Recv[bool]{}))`. Keep the `*kont.Suspension[bool]` with this exchange.
 2. Try `ready, next, err := sess.Advance(ep, pending)`. On `iox.ErrWouldBlock`, keep the same suspension and return. Retry on the owner when notified.
-3. On success, `next` is nil and `ready` holds the verdict. If you abandon the wait, call `pending.Discard()` on the owner and consume any late verdict before reusing the pair.
+3. On success, `next` is nil and `ready` holds the verdict.
+
+If you abandon a pending check, call `pending.Discard()` on the owner. This ends only the local wait. If the exchange is still open and you haven’t queued final headers, send `503` with `x.Headers` and call `x.Finish(nil)` when the callback reports success. Alternatively, cancel the exchange with `x.Cancel()`. Consume any late verdict before reusing the pair.
 
 If the service can start draining during the check, use a `tempo.Residual` to track both events. Apply each event with `state = state.Step(event)`. Let `state.Observe()` return true only after a positive verdict and before draining starts. A positive verdict that arrives during drain still yields `503`.
 

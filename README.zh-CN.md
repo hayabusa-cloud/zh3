@@ -303,7 +303,9 @@ available, next, err := sess.Advance(ep, pending)
 - 如果 `err` 为 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，`next` 就是原来的 `pending`。将它与 `x` 和 `ep` 一起保存，直接返回，暂不调用 `x.Headers`。通过 `checker` 执行 `sess.Send[bool]` 成功后，通知 urex 事件循环，在循环中重试 `sess.Advance(ep, pending)`。
 - 如果 `err` 为 `nil`，接收已完成。`available` 保存检查结果，`next` 为 `nil`。
 
-客户端可能在检查完成前就发完了请求。在服务器端，`OnEnd(x, nil)` 表示请求已接收完毕。此时仍可发送响应。若要放弃检查，请在事件循环中调用 `pending.Discard()`，并在复用这对端点前读走迟到的结果。
+客户端可能在检查完成前就发完了请求。在服务器端，`OnEnd(x, nil)` 表示请求已接收完毕。此时仍可发送响应。
+
+若要放弃检查，请在事件循环中调用 `pending.Discard()`。这只会结束本地等待。如果 HTTP 交换仍在进行，且最终响应头尚未入队，请调用 `x.Headers` 发送 `503` 并将 `finish` 作为回调传入，或调用 `x.Cancel()` 取消这次交换。复用这对端点前，请先读走迟到的检查结果。
 
 即使检查通过，结果到达前服务也可能已停止接受新任务。收到检查结果或停止接受新任务时，都要执行 `state = state.Step(event)` 来更新[就绪状态](https://pkg.go.dev/code.hybscloud.com/tempo)。只有检查通过且服务仍接受新任务时，`state.Observe()` 才应返回真。
 

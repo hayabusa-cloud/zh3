@@ -303,7 +303,9 @@ available, next, err := sess.Advance(ep, pending)
 - Si `err` es [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` es el mismo `pending` que pasaste a la llamada. Guárdalo junto con `x` y `ep` y sal del manejador sin llamar a `x.Headers`. Cuando `sess.Send[bool]` tenga éxito en `checker`, avisa al bucle de urex y vuelve a llamar allí a `sess.Advance(ep, pending)`.
 - Si `err` es `nil`, la recepción ha terminado. `available` contiene el resultado y `next` es `nil`.
 
-El cliente puede terminar de enviar la solicitud mientras la comprobación sigue pendiente. En el servidor, `OnEnd(x, nil)` indica que se ha recibido toda la solicitud. Todavía puedes enviar la respuesta. Si abandonas la comprobación, llama a `pending.Discard()` en el bucle de eventos y consume cualquier resultado tardío antes de reutilizar el par.
+El cliente puede terminar de enviar la solicitud mientras la comprobación sigue pendiente. En el servidor, `OnEnd(x, nil)` indica que se ha recibido toda la solicitud. Todavía puedes enviar la respuesta.
+
+Si abandonas la comprobación, llama a `pending.Discard()` en el bucle de eventos. Esto solo pone fin a la espera local. Si el intercambio sigue abierto y aún no has puesto en cola las cabeceras de la respuesta final, envía `503` con `finish` como callback de `x.Headers` o llama a `x.Cancel()`. Consume cualquier resultado tardío antes de reutilizar el par.
 
 Un resultado positivo puede llegar después de que el servicio haya dejado de aceptar trabajo. Actualiza el [estado de disponibilidad](https://pkg.go.dev/code.hybscloud.com/tempo) con `state = state.Step(event)` tanto al recibir el resultado como al dejar de aceptar trabajo. Define `state.Observe()` de modo que solo devuelva verdadero si la comprobación fue positiva y el servicio sigue aceptando trabajo.
 

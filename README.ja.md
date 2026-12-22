@@ -303,7 +303,9 @@ available, next, err := sess.Advance(ep, pending)
 - `err` が [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) なら、`next` は元の `pending` と同じ値です。この値を `x` と `ep` と一緒に保存し、`x.Headers` を呼ばずに戻ります。`checker` 側で `sess.Send[bool]` が成功したら、urex のイベントループに通知し、そのループ上で `sess.Advance(ep, pending)` を再試行します。
 - `err` が `nil` なら受信は完了です。`available` に結果が入り、`next` は `nil` になります。
 
-チェックの途中でクライアントがリクエストの送信を終えることがあります。サーバー側の `OnEnd(x, nil)` はリクエストの受信完了を示し、その後でもレスポンスを送信できます。チェックを打ち切る場合は、イベントループ上で `pending.Discard()` を呼び、遅れて届く結果を受け取ってからエンドポイントの組を再利用してください。
+チェックの途中でクライアントがリクエストの送信を終えることがあります。サーバー側の `OnEnd(x, nil)` はリクエストの受信完了を示し、その後でもレスポンスを送信できます。
+
+チェックを打ち切る場合は、イベントループ上で `pending.Discard()` を呼びます。これで終了するのはローカルでの待機だけです。HTTP のやり取りが続いていて、最終レスポンスのヘッダーをまだキューに入れていない場合は、`finish` をコールバックに指定して `x.Headers` で `503` を返すか、`x.Cancel()` を呼びます。遅れて届いた結果は、エンドポイントの組を再利用する前に受け取ってください。
 
 チェックに合格したという結果が届く前に、サービスが新規リクエストの受け付けを停止する場合があります。結果が届いたときと、受け付けを停止したときに、それぞれ `state = state.Step(event)` で[サービスの状態](https://pkg.go.dev/code.hybscloud.com/tempo)を更新します。チェックに合格し、引き続きリクエストを受け付けている場合に限り、`state.Observe()` が真を返すようにします。
 
