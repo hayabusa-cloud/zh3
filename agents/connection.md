@@ -7,9 +7,15 @@
 5. Pass `p` to `b.Accept(p)` on the server or `b.Dial(peer, p)` on the client. Success consumes `p` before the handshake completes. On refusal, reuse it or call `p.Close()`.
 6. Start the loop with `rt.Run(ctx)`. Clients can [issue requests](exchange.md) after `OnOpen` succeeds. Wait for `OnSettings` before [Extended CONNECT](connect.md).
 
-`Options.Connections` counts pending and active connections together. The default is one. A closing connection keeps its slot through `OnClose`.
+`Options.Connections` counts pending and active connections together. The default is one.
 
 On the returned connection, `c.SetDeadline(t)` covers the handshake and subsequent work. Clear it with `c.SetDeadline(time.Time{})`.
+
+## Retry a blocked opening
+
+If the handshake fails, the binding releases its slot after `OnOpen` returns. For an established connection, it releases the slot after `OnClose` returns. QUIC can keep its own slot longer while the connection closes or drains.
+
+If `b.Accept(p)` or `b.Dial(peer, p)` returns `iox.ErrWouldBlock`, you still own `p`. No callback signals when capacity returns. Retry with backoff on the urex event loop. For example, an application driver can set `urex.DriverState.Deadline` to the time of the next attempt. If you stop retrying, call `p.Close()`.
 
 ## Drain before closing
 

@@ -8,40 +8,42 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
+Linux の `io_uring` を利用し、HTTP/3 と WebTransport を Go だけで実装しています。
+
 ## 概要
 
-`zh3` は、Linux のクライアントとサーバー向けに HTTP/3 と WebTransport を Go だけで実装したパッケージです。1 つの QUIC 接続で、複数の HTTP リクエストと 1 つの WebTransport セッションを並行して扱えます。
+`zh3` は、QUIC 上で動作する HTTP/3 と WebTransport を Go で実装したパッケージです。1 本の接続で複数の HTTP リクエストと 1 つの WebTransport セッションを並行して処理できます。
 
-たとえば、クライアントは `GET /ready` を送信しながら、リアルタイムに更新を受け取るためのセッションを開けます。HTTP レスポンスの受信中でも、`OnSession` が呼び出された時点でセッションを使い始められます。
+たとえば監視サービスでは、WebTransport で温度の測定値を配信しながら、HTTP/3 で `GET /ready` に応答できます。どちらのハンドラーも [urex](https://pkg.go.dev/code.hybscloud.com/urex) の同じイベントループで動作します。このループがトランスポート層の [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) を駆動し、Linux の `io_uring` で UDP パケットを送受信します。
 
-QUIC の処理は [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) が担います。1 つの [urex](https://pkg.go.dev/code.hybscloud.com/urex) イベントループが、`io_uring` を使った UDP の入出力とアプリケーションのコールバックを処理します。他のストリームの処理も進められるように、各コールバックは短時間で終了させてください。
+`GET /ready` に応答する前に新しい処理を受け付けられるか確認すると、次の測定時刻までに結果が出ないことがあります。ハンドラーが次の処理を保存して制御を戻せば、イベントループは測定値の配信を続けられます。結果が届いたら、アプリケーションは同じループ上でリクエストの処理を再開します。
 
 ## インストール
 
 Go 1.27 以降と、`io_uring` が有効な Linux 6.18 以降が必要です。arm64 のデフォルトビルドには FEAT_LSE2 が必要です。Go の FIPS 140 モードが有効な場合、[`Binding.Prepare`](agents/connection.md) はエラーを返します。
 
-自分の Go モジュールに zh3 を追加するには、`go get code.hybscloud.com/zh3` を実行します。リポジトリをクローン済みであれば、次のサンプルをそのまま試せます。
+Go モジュールに `zh3` を追加するには、`go get code.hybscloud.com/zh3` を実行します。サンプルを試すには、[`zh3` リポジトリ](https://github.com/hayabusa-cloud/zh3)をクローンし、リポジトリのルートで以下のコマンドを実行してください。
 
-## クライアントとサーバーを一緒に実行する
+## ローカルでサーバーを試す
 
-リポジトリのルートから[ループバックサンプル](examples/loopback/main_linux.go)を実行します。サンプルはクライアントとサーバーで 1 つの UDP ソケットを共有し、一時的な TLS 証明書を生成します。
+[ループバックのサンプル](examples/loopback/main_linux.go)では、一時的な TLS 証明書を生成し、1 つの UDP ソケットを共有するサーバーとテスト用クライアントを起動します。`GET /ready` の応答と、`/session` での WebTransport セッションの確立を確認します。
 
 ```sh
 GOWORK=off go run ./examples/loopback
 ```
 
-クライアントは `GET /ready` を送信し、`/session` で WebTransport セッションを確立します。両方の処理が成功すると、プログラムは次の 2 行を出力して終了します。
+GET の応答の受信とセッションの確立は、どちらが先に完了してもかまいません。両方が成功すると、次の 2 行を出力して終了します。
 
 ```text
 GET /ready 200 ready
 WebTransport session established
 ```
 
-クライアントは `OnHeaders` で HTTP ステータスを確認し、`OnData` で本文を集めます。`OnEnd` が受信の成功を通知した時点で、本文が `ready` と一致するかを確認します。セッションが確立するのは、この確認の前でも後でもかまいません。
+クライアントは `OnOpen` で接続の成功を確認すると、すぐに GET を送信します。WebTransport セッションを開くには、`OnSettings` で `Connect`、`Datagram`、`WebTransport` がすべて有効であることを確認してから、拡張 CONNECT リクエストを送信します。
 
 ## WebTransport サーバーの起動
 
-別のプロセスから接続するには、同じサンプルに証明書と秘密鍵を指定します。ローカルで試す場合は、OpenSSL 3 を使って有効期間が 1 日の `loopback.test` 用の証明書を一時ディレクトリに作成します。最後のコマンドで、クライアントの設定に使う証明書のパスを表示します。
+証明書と秘密鍵を指定すると、同じプログラムをサーバー単体で実行できます。ローカルで試すには、OpenSSL 3 を使って一時ディレクトリに有効期間が 1 日の `loopback.test` 用証明書を作成します。最後のコマンドで証明書のパスを表示します。
 
 ```sh
 demo=$(mktemp -d) &&
@@ -51,7 +53,9 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-同じシェルで、リポジトリのルートからサーバーを起動します。すでに `loopback.test` 用の証明書がある場合は、`-cert` と `-key` に手元のファイルを指定できます。
+`loopback.test` 用の証明書がすでにある場合は、`demo=$(mktemp -d)` だけを実行してサンプル用のディレクトリを作成します。サーバーを起動する 2 つのコマンドでは、`-cert` と `-key` に手元のファイルのパスを指定してください。
+
+同じシェルでサーバーを起動します。
 
 ```sh
 GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem"
@@ -63,21 +67,21 @@ GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem
 Listening on 127.0.0.1:4433
 ```
 
-WebTransport ドラフト 17 に対応したクライアントで、この証明書を信頼するように設定します。TLS サーバー名を `loopback.test` にして `127.0.0.1:4433` に接続し、`Origin: https://loopback.test` を指定して `/session` でセッションを開きます。たとえば `ping` というデータグラムを送信してみてください。サーバーはデータグラムごとに 1 回だけ返信を試みます。
+エコーを試すには、WebTransport ドラフト 17 に対応したクライアントでこの証明書を信頼するように設定します。TLS サーバー名を `loopback.test` にして `127.0.0.1:4433` に接続し、`Origin: https://loopback.test` を指定して `/session` でセッションを開きます。`ping` というデータグラムを送ると、サーバーは 1 回だけ返信を試みます。
 
 ## zh3 を urex に組み込む
 
-この例では、`serve(ctx, cfg)` が QUIC 用の UDP ソケットをバインドし、urex のイベントループを起動します。
+自分のアプリケーションで両方のルートを扱うには、各ハンドラーを 1 つの `zh3.Config` に設定します。次の `serve(ctx, cfg)` は `zh3.Binding` を使って HTTP/3 と QUIC を urex のイベントループに組み込みます。
 
-1. ランタイムを作成する前に、`urex.Apply` で `b.Middleware()` を適用し、QUIC と HTTP/3 をまとめて登録します。
-2. `sock.ListenUDP4` でソケットを開きます。`b.BindFD` が成功すると、ランタイムがソケットの所有権を引き継ぎ、終了時に閉じます。
+1. `zh3.NewBinding` でバインディングを作成し、`urex.NewRuntime` を呼ぶ前に `urex.Apply` で `b.Middleware()` を適用します。
+2. `sock.ListenUDP4` で UDP ソケットをバインドします。`b.BindFD` が成功すると、ランタイムがソケットの所有権を引き継ぎ、終了時に閉じます。
 3. `b.Prepare(cfg)` でハンドシェイク 1 回分のリソースを確保します。`b.Accept(opening)` は登録に成功すると、所有権を `zh3` に移し、クライアントの接続を待たずに戻ります。
-4. `rt.Run(ctx)` で urex を起動し、呼び出し元の goroutine でイベントループを実行します。
+4. `rt.Run(ctx)` を呼び、呼び出し元の goroutine でイベントループを起動します。
 
 <details>
 <summary>Go サーバーのコード全体を表示する</summary>
 
-プログラムを `main.go` という名前で証明書と同じ一時ディレクトリに保存します。リングを小さくし、登録バッファを 256 KiB に設定することで、ロックするメモリの量を抑えます。
+プログラムを `$demo` ディレクトリに `main.go` という名前で保存します。リングを小さくし、登録バッファを 256 KiB に設定することで、ロックするメモリの量を抑えます。
 
 ```go
 package main
@@ -225,15 +229,94 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-接続の確立に失敗すると `OnOpen` がコンテキストをキャンセルします。成功した場合は、接続が閉じたときに `OnClose` がキャンセルします。ループが入出力の処理を続けられるよう、コールバック内ではブロックを避けてください。
+サーバーはハンドシェイクに失敗すると `OnOpen` でコンテキストをキャンセルします。接続が確立した場合は、接続が閉じたときに `OnClose` でキャンセルします。`rt.Run(ctx)` が戻ると、`defer rt.Shutdown()` で登録した処理がランタイムのリソースを解放します。
 
-WebTransport では、`OnHeaders` が CONNECT を受け取る前に `Allow` がパスとオリジンを確認します。サーバーは `200` を返し、ストリームを開いたままにします。`GET /ready` では、ヘッダーの送信後に `sendReady` が本文を送信し、その後 `finish` が FIN をキューに入れます。このハンドラーに届くその他のリクエストには `404` を返します。
+リクエストごとに `zh3.Exchange` が 1 つあります。`GET /ready` の場合、`handleHeaders` は `sendReady` を `x.Headers` に渡します。ヘッダーの書き込みに成功すると、`sendReady` が本文と次のコールバック `finish` を引数に `x.Send` を呼び出します。QUIC が本文を受け付けると、`finish` が FIN をキューに入れてレスポンスの終わりを示します。
+
+## WebTransport セッション
+
+`/session` では、セッションが続く間、サーバーは CONNECT ストリームを開いたままにします。[WebTransport ハンドラー](webtransport/session.go) の `Allow` でパスと `Origin` ヘッダーを確認します。許可したリクエストに対しては、`OnHeaders` が `Content-Type` と `Content-Length` を含まない `200` レスポンスを返して CONNECT を受け入れます。`handleHeaders` に届いたその他のリクエストには `404` を返します。
+
+`Allow` が未設定の場合や `false` を返した場合、`zh3` はサーバーの `OnHeaders` と `OnEnd` を呼び出さずに `403` を返します。サーバーが `OnHeaders` 内で CONNECT を拒否した場合は、`OnEnd` も呼び出されます。どちらの場合もサーバーは先に届いたセッションデータを破棄し、クライアントは `OnData` で HTTP レスポンスの本文を読み取れます。
+
+CONNECT が成功すれば、`GET /ready` の処理中でも `OnSession` に渡されたセッションをすぐに使えます。
+
+測定値が 1 件届かなくても次の値で代用できる場合は、リアルタイム配信にデータグラムを使えます。`s.Datagram` は送信を 1 回だけ試み、受け付けた場合はデータをコピーします。そのため、`OnDatagram` で受け取ったバイト列をそのまま送り返せます。
+
+### ストリームで測定値を送信する
+
+最初の測定値をひとまとまりで届けるには、[送信専用ストリーム](agents/webtransport.md#streams-and-datagrams)を開き、FIN で測定値の終わりを示します。その間もデータグラムのエコーは続きます。
+
+次のコードを `main` の `err = serve(ctx, cfg)` の直前に追加します。これで `b.Prepare` がハンドラーをコピーする時点で両方のコールバックが設定されています。
+
+```go
+reading := []byte("temp_c=21.5\n")
+sendReading := func(s webtransport.Session) {
+	stream, err := s.Open(true)
+	if err != nil {
+		return
+	}
+
+	done := func(st webtransport.Stream, _ int, err error) {
+		if err != nil || st.Finish(nil) != nil {
+			_ = st.Reset(1)
+		}
+	}
+	if err := stream.Send(reading, done); err != nil {
+		_ = stream.Reset(1)
+	}
+}
+cfg.WebTransport.OnSession = sendReading
+cfg.WebTransport.OnStreamAvailable = func(s webtransport.Session, uni bool) {
+	if uni {
+		sendReading(s)
+	}
+}
+```
+
+`s.Open(true)` が `iox.ErrWouldBlock` を返すと、`sendReading` はイベントループに制御を戻します。`OnStreamAvailable` は `uni` が真のときにこの関数をもう一度呼び出します。ストリームを開く際に別のエラーが発生した場合は、今回の測定値の送信を見送ります。同じストリームで応答を受け取るには、`s.Open(false)` で双方向ストリームを開きます。
+
+`stream.Send` が `nil` を返したら、`done` が戻るまで `reading` の内容を変更しないでください。送信に成功すると `done` が `Finish` を呼び出し、このストリームの FIN をキューに入れます。セッションは開いたままです。送信またはストリームの終了に失敗した場合、この例では `Reset(1)` を呼び出します。
+
+受信側では、`OnStream` で新しいストリームを受け取り、`webtransport.Handler.OnData` でそのストリームのバイト列を集めます。1 回の送信に対してコールバックが複数回呼ばれることがあります。`OnEnd` が正常終了を通知した時点で、受信したデータを連結すると `temp_c=21.5\n` になります。
+
+### ストリームやセッションを閉じる
+
+双方向ストリームでは `Reset` が送信を終了し、`Stop` が受信データの受け渡しを停止します。たとえば `Reset(31)` と `Stop(32)` がともに成功すると、処理中の送信のコールバックが 1 回だけ呼び出され、受け付けたバイト数と `webtransport.ResetError(31)` が渡されます。`OnEnd` には `webtransport.ResetError(32)` が渡されます。コールバックの実行前に接続が閉じても、どちらの結果も変わりません。
+
+`Reset` が成功すると、以降の送信と `Reset` の呼び出しは `zh3.ErrClosed` を返します。`Session.Close` が成功した時点で、そのセッションでは新しいストリームを開くこともデータグラムを送ることもできなくなります。対応する CONNECT リクエスト経由のデータグラム送信も受け付けなくなります。
+
+## 受け付け可能かどうかを非同期で確認する
+
+ここまでの例では `handleHeaders` が `GET /ready` にすぐに応答します。[処理に余力があるかを先に確認する](agents/ready.md)場合は、結果を待つ間にハンドラーからいったん戻ります。これでイベントループは測定値の配信を続けられます。
+
+プロセス内で確認するには、`ep, checker := sess.New()` で[エンドポイントの組](https://pkg.go.dev/code.hybscloud.com/sess)を作成します。確認する側は `checker` で結果を送り、ハンドラーは `ep` で受け取ります。1 組につき同時に実行するチェックは 1 件までです。
+
+`OnHeaders` で `GET /ready` を処理する分岐に入ったら、[受信の準備](https://pkg.go.dev/code.hybscloud.com/takt)をして 1 回だけ受信を試みます。結果がまだ届いていなければ、`pending` が[処理の再開位置](https://pkg.go.dev/code.hybscloud.com/kont)を保持します。
+
+```go
+receive := kont.ExprPerform(sess.Recv[bool]{})
+_, pending := takt.Step(receive)
+available, next, err := sess.Advance(ep, pending)
+```
+
+- `err` が [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) なら、`next` は元の `pending` と同じ値です。この値を `x` と `ep` と一緒に保存し、`x.Headers` を呼ばずに戻ります。`checker` 側で `sess.Send[bool]` が成功したら、urex のイベントループに通知し、そのループ上で `sess.Advance(ep, pending)` を再試行します。
+- `err` が `nil` なら受信は完了です。`available` に結果が入り、`next` は `nil` になります。
+
+チェックの途中でクライアントがリクエストの送信を終えることがあります。サーバー側の `OnEnd(x, nil)` はリクエストの受信完了を示し、その後でもレスポンスを送信できます。
+
+チェックを打ち切る場合は、イベントループ上で `pending.Discard()` を呼びます。これで終了するのはローカルでの待機だけです。HTTP のやり取りが続いていて、最終レスポンスのヘッダーをまだキューに入れていない場合は、`finish` をコールバックに指定して `x.Headers` で `503` を返すか、`x.Cancel()` を呼びます。遅れて届いた結果は、エンドポイントの組を再利用する前に受け取ってください。
+
+チェックに合格したという結果が届く前に、サービスが新規リクエストの受け付けを停止する場合があります。結果が届いたときと、受け付けを停止したときに、それぞれ `state = state.Step(event)` で[サービスの状態](https://pkg.go.dev/code.hybscloud.com/tempo)を更新します。チェックに合格し、引き続きリクエストを受け付けている場合に限り、`state.Observe()` が真を返すようにします。
 
 ## チェックの結果が有効な間だけレスポンスを送信する
 
-ステータス `200` のヘッダーを送信キューに入れた直後に、サービスが新しいリクエストの受け付けを停止したとします。ステータスを `503` に変更することはできませんが、`ready` の残りのバイトの送信は中止できます。`SendWhen` を使うと、書き込みを試みるたびにサービスの準備状態を確認できます。
+チェックが完了したら、`x.Headers` を呼ぶ前に `state.Observe()` の戻り値でステータスを決めます。
 
-`handleHeaders` の `GET /ready` を処理する分岐で、`r := &reply{x: x}` を作成し、`status, done = "200", r.sendReady` と設定します。このリクエストの準備状態をチェックする側で `r` を保持し、結果が無効になったら urex のイベントループで `r.invalidate()` を呼び出します。
+- 偽なら `503` を返し、コールバックに `finish` を指定して本文なしでレスポンスを終了します。
+- 真なら `200` を返します。`r := &reply{x: x}` を作成し、`x.Headers` に渡す `sendReady` を `r.sendReady` に置き換えます。
+
+`zh3` がヘッダーを受け付けるとステータスは確定します。`200` のレスポンスを書き込む途中でサービスが新規リクエストの受け付けを停止した場合は、`SendWhen` で残りのバイトの送信を中止できます。リクエストごとに `r` を保持し、受け付けを停止した時点で urex のイベントループ上で `r.invalidate()` を呼び出します。
 
 ```go
 type reply struct {
@@ -263,11 +346,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-`r.sendReady` はヘッダーの書き込みが成功してから本文を送信します。この例では `SendWhen` が送信を受け付けなかった場合、リクエストとレスポンスの両方をキャンセルします。`nil` が返ると、以降の再試行は zh3 が引き受けます。`r.done` から戻るまで、コールバックを指定しない場合は接続が閉じるまで、`ready` を変更しないでください。
+ヘッダーの書き込みに成功すると、`r.sendReady` が本文の送信を要求します。この例では `SendWhen` が送信を受け付けなかった場合、リクエストとレスポンスの両方をキャンセルします。`nil` が返ると、以降の再試行は `zh3` が引き受けます。`r.done` から戻るまで、コールバックを指定しない場合は接続が閉じるまで、`ready` を変更しないでください。
 
-[cove](https://pkg.go.dev/code.hybscloud.com/cove) の条件は、書き込みを試みるたびに `r.stale` を確認します。送信が保留中であれば、`Recheck` を呼び出すと、新たなパケットが届かなくても条件が再評価されます。
+`SendWhen` は書き込みを試みる前に毎回[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current` を評価します。この例では `r.invalidate()` が `r.stale` を設定して `Recheck` を呼び、パケットの到着を待たずに再評価を予約します。`current` で `state.Observe()` を直接参照する場合は、状態が変化した時点で `Recheck` を呼んでください。
 
-たとえば、QUIC が 2 バイトの DATA フレームヘッダーに続いて本文の `re` を受け付け、zh3 に `(2, iox.ErrWouldBlock)` を返したとします。残りは `ady` だけです。サーバー側のコールバックは 1 回だけ呼び出され、ローカルで受け付けた本文の合計バイト数が渡されます。
+たとえば、QUIC が 2 バイトの DATA フレームヘッダーに続いて `re` を受け付け、`zh3` に `(2, iox.ErrWouldBlock)` を返したとします。残りは `ady` だけです。結果を通知するコールバックは 1 回だけ呼び出され、バイト数には本文だけが含まれます。
 
 | 次のイベント | 結果のコールバック | サーバーの処理 |
 | --- | --- | --- |
@@ -275,7 +358,7 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 | 次の試行時にチェックの結果が無効になっている。 | `r.done(x, 2, zh3.RequestCancelled)` | 2 を記録して送信を終了する。 |
 | `x.SetDeadline` で設定した期限が先に来る。 | `r.done(x, 2, context.DeadlineExceeded)` | 2 を記録して送信を終了する。 |
 
-クライアントには本文全体が必要です。`re` だけを受信した後にストリームがリセットされた場合、先に受信した `200` だけではサービスが利用可能だと判断できません。
+このバイト数は送信側での進捗を示します。ループバックのクライアントは `OnHeaders` でステータスを確認し、`OnData` で本文を集めます。`OnEnd` が正常終了を通知し、本文全体が `ready` と一致した場合にだけ、サービスがリクエストを受け付けられると判断します。`200` と `re` を受け取った後でストリームがリセットされた場合は、その判断はできません。
 
 [条件付き書き込みのテスト](lifetime_linux_test.go)では、模擬的な書き込みを `re` の直後で止め、その後に書き込みを再開する場合と許可を取り消す場合を試します。[進捗のテスト](internal/wire/progress_test.go)では、すべての分割位置でフレーム全体と本文のバイト数を照合します。どちらもソケットを開かずに実行できます。
 
@@ -283,11 +366,16 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
 
-これらのテストでは [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) でバイト数を数え、[kont](https://pkg.go.dev/code.hybscloud.com/kont) で保留した処理を [takt](https://pkg.go.dev/code.hybscloud.com/takt) で進めます。[sess](https://pkg.go.dev/code.hybscloud.com/sess) の受信処理を別に実行すると、送信が成功しても受信側が待機中の場合があることを確認できます。詳しくは[条件付きレスポンスのガイド](agents/ready.md)を参照してください。
+`TestGuardedReady` は、キューが空の間は `sess.Advance` が保留中の受信操作を保持することも確認します。送信側から値が届くと、同じ受信操作が完了します。
 
 ## ブロックされた操作の再試行
 
-`SendWhen` 自体が [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) を返した場合は、先のコマンドがまだ完了していません。受け付けられなかった呼び出しの入力は保持されず、コールバックも呼び出されません。先のコマンドが成功したら、本文全体を再度送信してください。通知を受けても空き容量は予約されません。
+誰が再試行するかは `SendWhen` の戻り値で判断できます。
+
+- `nil` が返ったら、以降の書き込みは `zh3` が引き受けます。再開時にも条件を満たしていれば、`zh3` は残りの `ady` だけを送信します。
+- `iox.ErrWouldBlock` が返ったら、直前のコマンドがまだ完了していません。今回の呼び出しでは入力を保持せず、コールバックも呼び出しません。直前のコマンドが成功したら、`ready` 全体を再送信します。
+
+再試行のタイミングは操作によって異なります。通知を受けても空き容量は予約されません。
 
 | 操作 | 再試行のタイミング |
 | --- | --- |
@@ -302,23 +390,19 @@ GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wi
 
 HTTP リクエストと WebTransport ストリームの両方を開始できる場合、`zh3` は[待機を登録した順に呼び出し元へ通知します](wake_linux_test.go)。同じ `uni` 値で `Session.Open` が繰り返しブロックされても、待機の登録は 1 件のままで、最初の順番が維持されます。
 
-受信したフィールドとデータはコールバックの実行中だけ有効です。保持する場合はコピーしてください。`OnData` では処理したバイト数を返します。入力の長さより小さい値を返すと、`Resume` を呼び出すまでそのストリームのデータの受け渡しが止まります。
+受信したフィールドとデータはコールバックの実行中だけ有効です。保持する場合はコピーしてください。`OnData` では処理したバイト数を返します。入力の長さより小さい値を返すと、そのストリームのデータの受け渡しが一時停止します。続きを受け取れるようになったら、イベントループ上で `Resume` を呼び出します。
 
-## WebTransport セッション
+## 複数のクライアントに対応する
 
-ループバックサンプルのクライアントは `OnOpen` で GET リクエストを送信します。`OnSettings` で `Connect`、`Datagram`、`WebTransport` がすべて有効であることを確認してから、拡張 CONNECT リクエストを送信します。
+この例では、1 本の接続が閉じるとイベントループが停止します。複数のクライアントに対応するには、サービスの稼働中は urex のコンテキストを維持します。接続の確立に失敗した場合は `OnOpen` で処理し、接続ごとのリソースは `OnClose` で解放します。どちらの場合も共有コンテキストはキャンセルしません。
 
-ループバックサンプルでは、両端で [WebTransport ハンドラー](webtransport/session.go)を設定します。サーバーは `Allow` でパスが `/session` であることを確認し、`Origin` ヘッダーを検証します。次に `OnHeaders` で `Content-Type` と `Content-Length` を付けずに `200` を返し、CONNECT を受け入れます。
+たとえば `zh3.Options{Connections: 2, Streams: 2}` では、接続待ちと確立済みの接続を合わせて 2 本まで扱えます。新しいクライアントごとに `b.Prepare(cfg)` を呼び出し、得られた値を `b.Accept(opening)` に渡します。
 
-`Allow` が未設定の場合や `false` を返した場合、`zh3` はサーバーの `OnHeaders` と `OnEnd` を呼び出さずに `403` を返します。サーバーが `OnHeaders` 内で CONNECT を拒否した場合は、`OnEnd` も呼び出されます。どちらの場合もサーバーは先に届いたセッションデータを破棄し、クライアントは `OnData` で HTTP レスポンスの本文を読み取れます。
+`OnClose` が戻った後も、QUIC の接続が終了処理中またはドレイン中であれば、接続枠がまだ空いていないことがあります。`b.Accept` が `iox.ErrWouldBlock` を返した場合、接続枠が空いても通知はありません。`opening` を保持し、urex のイベントループで[時間を置いて再試行](agents/connection.md#retry-a-blocked-opening)します。再試行をやめる場合は `opening.Close()` を呼び出してください。
 
-CONNECT が成功したら、`OnSession` に渡されたセッションを使います。`Open(false)` は双方向ストリームを、`Open(true)` は送信専用ストリームを開きます。データグラムの送信は 1 回だけ試行し、到達は保証されません。呼び出しから戻ると入力バッファーを再利用できます。
+1 本の接続で `GET /ready` と CONNECT が HTTP リクエストの枠を両方使っていても、相手の QUIC の上限内であれば、サーバーは WebTransport ストリームをさらに 2 本開けます。この別枠を送信専用ストリームと双方向ストリームで共有します。
 
-`s.Datagram` は送信を受け付けると戻る前にデータをコピーするため、`OnDatagram` は受信したバイト列をそのまま渡せます。
-
-双方向ストリームでは `Reset` が送信を終了し、`Stop` が受信データの受け渡しを停止します。たとえば `Reset(31)` と `Stop(32)` がともに成功すると、処理中の送信のコールバックが 1 回だけ呼び出され、受け付けたバイト数と `webtransport.ResetError(31)` が渡されます。`OnEnd` には `webtransport.ResetError(32)` が渡されます。コールバックの実行前に接続が閉じても、どちらの結果も変わりません。
-
-`Reset` が成功すると、以降の送信と `Reset` の呼び出しは `zh3.ErrClosed` を返します。`Session.Close` が成功した時点で、そのセッションでは新しいストリームを開くこともデータグラムを送ることもできなくなります。対応する CONNECT リクエスト経由のデータグラム送信も受け付けなくなります。
+[接続を段階的に閉じる](agents/connection.md#drain-before-closing)には、`Conn.GoAway` で新規 HTTP リクエストを制限し、`Session.Drain` で相手にセッションの終了準備を促します。進行中の処理が完了したら `Conn.Close` を呼び出します。
 
 ## 対応プロトコル
 
