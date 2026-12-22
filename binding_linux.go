@@ -25,8 +25,15 @@ var (
 // Options sets owner-local capacities. Zero selects the documented default.
 type Options struct {
 	Connections int // concurrent openings and connections, 1–65535, default 1
-	Streams     int // concurrent application streams per connection and initiator, 1–4096, default 16
-	Batch       int // maximum connection visits per turn, default 32
+
+	// Streams limits concurrent HTTP requests and locally opened WebTransport
+	// streams separately per connection (1–4096, default 16). CONNECT counts
+	// as a request. Both WebTransport stream types share one limit.
+	// On the client, requests and bidirectional WebTransport streams also
+	// share the peer's bidirectional QUIC stream credit.
+	Streams int
+
+	Batch int // maximum connection visits per turn, default 32
 
 	// SendBuffer sets the QUIC send window per writer in bytes (default 4096).
 	// Use a power of two. The minimum is 4 bytes for HTTP/3 and 16 for WebTransport.
