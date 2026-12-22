@@ -77,6 +77,8 @@ type Opening struct {
 
 // Prepare allocates handshake state off the hot path. Supply a TLS 1.3
 // configuration with h3 as its only ALPN, or leave NextProtos empty.
+// Clients must set ServerName and RootCAs. Servers must supply a certificate.
+// Prepare returns an error when Go's FIPS 140 mode is enabled.
 func (b *Binding) Prepare(cfg Config) (*Opening, error) {
 	if cfg.TLS == nil {
 		return nil, ErrState

@@ -8,13 +8,23 @@
 
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
+## 概述
+
 `zh3` 用纯 Go 实现 HTTP/3 和 WebTransport，适用于 Linux 客户端和服务器。多个并发 HTTP 请求和一个 WebTransport 会话可以共用同一条 QUIC 连接。
 
-[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 提供 QUIC 传输。一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环驱动整个协议栈，通过 `io_uring` 收发 UDP 数据报，并执行应用的回调。
+例如，客户端可以在发送 `GET /ready` 的同时建立 WebTransport 会话，用于接收实时更新。一旦触发 `OnSession`，客户端就可以使用该会话，无需等到 HTTP 响应接收完毕。
+
+[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 提供 QUIC 传输。一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环通过 `io_uring` 收发 UDP 数据报，并执行应用的回调。回调应尽快返回，以便其他流继续传输数据。
+
+## 安装
+
+需要 Go 1.27 或更高版本，以及启用了 `io_uring` 的 Linux 6.18 或更高版本。arm64 的默认构建要求处理器支持 FEAT_LSE2。启用 Go 的 FIPS 140 模式时，[`Binding.Prepare`](agents/connection.md) 会返回错误。
+
+如需在自己的 Go 模块中使用 zh3，请运行 `go get code.hybscloud.com/zh3`。如果已经克隆了仓库，可以直接运行下面的示例。
 
 ## 同时运行客户端和服务器
 
-[回环示例](examples/loopback/main_linux.go)在同一个 UDP 套接字上启动客户端和服务器，并自动生成临时 TLS 证书。请在仓库根目录运行示例。需要 Go 1.27 或更高版本，以及启用了 `io_uring` 的 Linux 6.18 或更高版本。
+在仓库根目录运行[回环示例](examples/loopback/main_linux.go)。示例让客户端和服务器共用一个 UDP 套接字，并自动生成临时 TLS 证书。
 
 ```sh
 GOWORK=off go run ./examples/loopback
@@ -27,7 +37,7 @@ GET /ready 200 ready
 WebTransport session established
 ```
 
-第一行表示客户端已确认响应状态码为 `200`，正文为 `ready`。第二行表示 `OnSession` 已收到会话。两项操作共用一条 QUIC 连接，完成顺序不固定。
+客户端在 `OnHeaders` 中检查 HTTP 状态码，在 `OnData` 中收集正文，并在 `OnEnd` 报告成功时确认正文为 `ready`。会话既可能在这项检查之前建立，也可能在之后建立。
 
 ## 启动 WebTransport 服务器
 
@@ -53,7 +63,7 @@ GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem
 Listening on 127.0.0.1:4433
 ```
 
-将 WebTransport 客户端配置为信任该证书，以 `loopback.test` 作为 TLS 服务器名连接到 `127.0.0.1:4433`，然后携带 `Origin: https://loopback.test` 在 `/session` 上建立会话。例如，可以发送一个内容为 `ping` 的数据报。服务器对每个数据报只尝试回送一次。
+使用支持 WebTransport 草案第 17 版的客户端，并将其配置为信任该证书。以 `loopback.test` 作为 TLS 服务器名连接到 `127.0.0.1:4433`，然后携带 `Origin: https://loopback.test` 在 `/session` 上建立会话。例如，可以发送一个内容为 `ping` 的数据报。服务器对每个数据报只尝试回送一次。
 
 ## 将 zh3 挂载到 urex
 
@@ -221,9 +231,9 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 ## 仅在检查结果有效时发送响应
 
-假设服务器发送 `ready` 时，服务变得不可用。只需修改 `sendReady`，就能停止发送剩余的字节。HTTP 路由、WebTransport 处理器和事件循环都无需改动。
+假设 `200` 响应头已进入发送队列，这时服务停止接受新请求。虽然无法再将状态码改为 `503`，但仍可停止发送 `ready` 的剩余字节。使用 `SendWhen` 可以在每次尝试写入前检查服务是否仍然就绪。
 
-在包级作用域定义 `reply`。在 `sendReady` 中创建 `r := &reply{x: x}`，并将 `x.Send(ready, finish)` 换成 `r.send(ready)`。将 `r` 与对应的就绪检查关联起来。如果检查结果失效，请在 urex 事件循环中调用 `r.invalidate()`。
+在 `handleHeaders` 处理 `GET /ready` 的分支中，先创建 `r := &reply{x: x}`，再设置 `status, done = "200", r.sendReady`。将 `r` 与该请求的就绪检查关联起来。如果检查结果失效，请在 urex 事件循环中调用 `r.invalidate()`。
 
 ```go
 type reply struct {
@@ -233,9 +243,11 @@ type reply struct {
 	err      error
 }
 
-func (r *reply) send(body []byte) error {
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
 	current := func(zh3.Exchange) bool { return !r.stale }
-	return r.x.SendWhen(body, current, r.done)
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) invalidate() {
@@ -251,11 +263,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-`r.send(ready)` 返回 `nil` 后，重试由 `zh3` 负责。请保持 `ready` 的内容不变，直到 `r.done` 返回。如果传入的回调为 `nil`，请保持缓冲区内容不变，直到连接关闭。
+`r.sendReady` 只在响应头发送成功后提交正文。如果 `SendWhen` 拒绝本次发送，示例会取消该请求和响应。如果返回 `nil`，则由 zh3 负责重试。请保持 `ready` 的内容不变，直到 `r.done` 返回。若未指定回调，则需保持到连接关闭。
 
-`SendWhen` 在每次尝试发送前检查 [cove](https://pkg.go.dev/code.hybscloud.com/cove) 条件。即使没有新数据包到达，`Recheck` 也会安排事件循环重新检查该条件。
+[cove](https://pkg.go.dev/code.hybscloud.com/cove) 条件在每次尝试写入前检查 `r.stale`。只要发送尚未完成，即使没有新数据包到达，`Recheck` 也会安排事件循环重新检查该条件。
 
-例如，假设 QUIC 已接受两个字节的 DATA 帧头和正文的前两个字节 `re`。此时写入正文的调用向 `zh3` 返回 `(2, iox.ErrWouldBlock)`，只剩 `ady` 待写入。服务器只收到一次回调，获知本地累计接受的正文字节数。
+例如，QUIC 先接受两个字节的 DATA 帧头，再接受正文中的 `re`，并向 zh3 返回 `(2, iox.ErrWouldBlock)`。只剩下 `ady` 待写入。服务器只收到一次结果回调，获知本地累计接受的正文字节数。
 
 | 后续事件 | 结果回调 | 服务器操作 |
 | --- | --- | --- |
@@ -263,13 +275,19 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 | 下次尝试时检查结果已失效。 | `r.done(x, 2, zh3.RequestCancelled)` | 记录 2，停止发送。 |
 | `x.SetDeadline` 设置的截止时间先到。 | `r.done(x, 2, context.DeadlineExceeded)` | 记录 2，停止发送。 |
 
-客户端独立验证接收结果。它在 `OnData` 中收集正文，并在 `OnEnd` 成功时检查正文是否为 `ready`。
+客户端仍需收到完整的响应正文。如果只收到 `re`，随后流就被重置，客户端不能仅凭之前的 `200` 判断服务已就绪。
 
-[进度测试](internal/wire/progress_test.go)使用 [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) 在每个可能的分割点核对帧和正文的字节数。[条件发送测试](lifetime_linux_test.go)恢复或丢弃 [kont](https://pkg.go.dev/code.hybscloud.com/kont) 中挂起的操作，并通过 [sess](https://pkg.go.dev/code.hybscloud.com/sess) 展示为何本地发送成功后接收方仍可能处于等待状态。
+[条件发送测试](lifetime_linux_test.go)让模拟的写入器在接受 `re` 后暂停，随后恢复写入或撤销发送许可。[进度测试](internal/wire/progress_test.go)在每个可能的分割点核对帧和正文的字节数。以下两项测试都无需打开套接字。
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+```
+
+这些测试使用 [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) 统计字节数，用 [takt](https://pkg.go.dev/code.hybscloud.com/takt) 推进由 [kont](https://pkg.go.dev/code.hybscloud.com/kont) 挂起的操作。单独的 [sess](https://pkg.go.dev/code.hybscloud.com/sess) 接收操作展示了为何本地发送成功后接收方仍可能处于等待状态。详见[条件响应指南](agents/ready.md)。
 
 ## 重试受阻的操作
 
-如果 `r.send(ready)` 本身返回 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，重试仍由调用方负责。`zh3` 不会保留输入或回调。请按下表所示的时机重试整个操作。就绪通知不会预留容量。
+如果 `SendWhen` 本身返回 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，说明上一条命令仍未完成。zh3 不会保留本次调用的输入，也不会触发相应的回调。请在上一条命令成功后重试发送整个正文。就绪通知不会预留容量。
 
 | 操作 | 重试时机 |
 | --- | --- |
@@ -278,6 +296,7 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 | `Session.Open` | 在 `OnStreamAvailable` 中使用相同的 `uni` 值重试。 |
 | `Session.Drain`、`Session.Close` | 在会话的 `OnControlReady` 中重试。 |
 | `Conn.GoAway`、`Exchange.SetPriority` | 在连接的 `OnControlReady` 中重试。 |
+| `Exchange.Datagram`、`Session.Datagram` | 返回后即可复用输入缓冲区。没有后续回调，由应用决定是否重试。 |
 
 若要主动建立连接，请将 `Opening` 传给 `b.Dial`。若 `b.Accept` 或 `b.Dial` 失败，可用同一个 `Opening` 重试，或调用 `Opening.Close` 将其释放。
 
@@ -287,7 +306,7 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 
 ## WebTransport 会话
 
-回环示例中的客户端在 `OnOpen` 中发送 GET 请求，在 `OnSettings` 中检查服务器的设置后再发起扩展 CONNECT 请求。
+回环示例中的客户端在 `OnOpen` 中发送 GET 请求。等到 `OnSettings` 确认服务器支持 `Connect`、`Datagram` 和 `WebTransport` 后，客户端才会发送扩展 CONNECT 请求。
 
 回环示例在两端都配置了 [WebTransport 处理器](webtransport/session.go)。服务器在 `Allow` 中检查路径是否为 `/session`，并核对 `Origin` 请求头。检查通过后，服务器在 `OnHeaders` 中返回不含 `Content-Type` 和 `Content-Length` 的 `200` 响应，接受 CONNECT 请求。
 

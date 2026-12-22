@@ -8,26 +8,36 @@
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zh3` implements HTTP/3 and WebTransport in pure Go for Linux clients and servers. A single QUIC connection can carry concurrent HTTP requests and one WebTransport session.
+## Overview
 
-[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) provides QUIC. One [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop drives the stack, handles UDP I/O through `io_uring`, and runs your callbacks.
+`zh3` implements HTTP/3 and WebTransport in pure Go for Linux clients and servers. One QUIC connection can carry concurrent HTTP requests and one WebTransport session.
+
+For example, a client can send `GET /ready` while opening a session for live updates. It can start using the session as soon as `OnSession` runs, even if the HTTP response is still arriving.
+
+[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) provides QUIC. A single [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop handles UDP I/O through `io_uring` and runs your callbacks. Keep each callback short so other streams can make progress.
+
+## Installation
+
+Use Go 1.27 or later and Linux 6.18 or later with `io_uring` enabled. Default arm64 builds require FEAT_LSE2. [`Binding.Prepare`](agents/connection.md) returns an error in Go’s FIPS 140 mode.
+
+To add zh3 to your own Go module, run `go get code.hybscloud.com/zh3`. To try it from a checkout, go straight to the example below.
 
 ## Run a client and server together
 
-The [loopback example](examples/loopback/main_linux.go) starts both endpoints on one UDP socket and generates a temporary TLS certificate. Run it from the repository root with Go 1.27 or later and Linux 6.18 or later with `io_uring` enabled.
+The [loopback example](examples/loopback/main_linux.go) starts both endpoints on one UDP socket and generates a temporary TLS certificate. Run it from the repository root.
 
 ```sh
 GOWORK=off go run ./examples/loopback
 ```
 
-The client sends `GET /ready` and opens a WebTransport session at `/session`. Once both succeed, the program prints the following lines and exits.
+The client sends `GET /ready` and opens a WebTransport session at `/session`. After both succeed, the program prints these lines and exits.
 
 ```text
 GET /ready 200 ready
 WebTransport session established
 ```
 
-The first line shows the HTTP status `200` and response body `ready`. The second confirms that the client received the session in `OnSession`. Both operations share one QUIC connection and can finish in either order.
+The client checks the HTTP status in `OnHeaders`, collects the body in `OnData` and verifies `ready` when `OnEnd` reports success. The session can open before or after that check.
 
 ## Start a WebTransport server
 
@@ -53,7 +63,7 @@ The server prints its UDP address and waits for one connection. It exits when th
 Listening on 127.0.0.1:4433
 ```
 
-Configure a WebTransport client to trust the certificate. Connect to `127.0.0.1:4433` with `loopback.test` as the TLS server name and open `/session` with `Origin: https://loopback.test`. For example, send `ping` as a datagram. The server tries to echo each datagram once.
+Use a WebTransport draft 17 client that trusts the certificate. Connect to `127.0.0.1:4433` with `loopback.test` as the TLS server name and open `/session` with `Origin: https://loopback.test`. For example, send `ping` as a datagram. The server tries to echo each datagram once.
 
 ## Mount zh3 on urex
 
@@ -221,9 +231,9 @@ For WebTransport, `Allow` checks the path and origin before `OnHeaders` receives
 
 ## Send a response while it is still valid
 
-Suppose the service becomes unavailable while the server is sending `ready`. To stop sending the remaining bytes, change only `sendReady`. The HTTP routing, WebTransport handler, and event loop stay the same.
+Suppose the service stops accepting work after you queue the `200` headers. You can no longer respond with `503`, but you can still stop sending the rest of `ready`. Use `SendWhen` to check readiness before each write attempt.
 
-Define `reply` at package scope. In `sendReady`, create `r := &reply{x: x}` and replace `x.Send(ready, finish)` with `r.send(ready)`. Keep `r` with the readiness check. If the result becomes stale, call `r.invalidate()` on the urex loop.
+In the `GET /ready` branch of `handleHeaders`, create `r := &reply{x: x}` and set `status, done = "200", r.sendReady`. Keep `r` with this request’s readiness check. If the result becomes stale, call `r.invalidate()` on the urex event loop.
 
 ```go
 type reply struct {
@@ -233,9 +243,11 @@ type reply struct {
 	err      error
 }
 
-func (r *reply) send(body []byte) error {
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
 	current := func(zh3.Exchange) bool { return !r.stale }
-	return r.x.SendWhen(body, current, r.done)
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) invalidate() {
@@ -251,11 +263,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-Once `r.send(ready)` returns `nil`, `zh3` takes responsibility for retries. Keep `ready` unchanged until `r.done` returns. If you pass a `nil` callback, keep the buffer unchanged until the connection closes.
+`r.sendReady` submits the body only after the headers succeed. This example cancels the exchange if `SendWhen` refuses the body. On a `nil` return, zh3 takes over retries. Keep `ready` unchanged until `r.done` returns or, without a callback, until the connection closes.
 
-`SendWhen` checks the [cove](https://pkg.go.dev/code.hybscloud.com/cove) condition before each attempt. `Recheck` schedules another check on the event loop even if no packet arrives.
+The [cove](https://pkg.go.dev/code.hybscloud.com/cove) condition checks `r.stale` before each attempt. While the send is pending, `Recheck` schedules another check even if no packet arrives.
 
-For example, suppose QUIC accepts the two-byte DATA header and the first two body bytes, `re`. The body write returns `(2, iox.ErrWouldBlock)` to `zh3`. Only `ady` remains. The callback runs once and counts only the body bytes accepted locally.
+For example, QUIC accepts the two-byte DATA frame header, then accepts `re` and returns `(2, iox.ErrWouldBlock)` to zh3. Only `ady` remains. The server gets one callback with the total number of body bytes accepted locally.
 
 | Next event | Result callback | Server action |
 | --- | --- | --- |
@@ -263,13 +275,19 @@ For example, suppose QUIC accepts the two-byte DATA header and the first two bod
 | The check is stale at the next attempt. | `r.done(x, 2, zh3.RequestCancelled)` | Record 2 and stop. |
 | The deadline set by `x.SetDeadline` expires first. | `r.done(x, 2, context.DeadlineExceeded)` | Record 2 and stop. |
 
-The client verifies delivery separately. It collects the body in `OnData` and checks for `ready` when `OnEnd` succeeds.
+The client still needs the complete body. If it receives only `re` followed by a stream reset, the earlier `200` is insufficient to report readiness.
 
-The [progress test](internal/wire/progress_test.go) uses [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) to check both frame and body counts at every split. The [guarded send test](lifetime_linux_test.go) resumes or discards a [kont](https://pkg.go.dev/code.hybscloud.com/kont) suspension and uses [sess](https://pkg.go.dev/code.hybscloud.com/sess) to show why a receiver can still be waiting after a successful send.
+The [guarded write test](lifetime_linux_test.go) pauses a simulated writer after `re`, then resumes the write or revokes permission. The [progress test](internal/wire/progress_test.go) checks the frame and body counts at every split. Run both without opening a socket.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+```
+
+The tests use [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) to count bytes and [takt](https://pkg.go.dev/code.hybscloud.com/takt) to advance a [kont](https://pkg.go.dev/code.hybscloud.com/kont) suspension. A separate [sess](https://pkg.go.dev/code.hybscloud.com/sess) receive shows why a sender’s success can leave the receiver waiting. See the [guarded response guide](agents/ready.md).
 
 ## Retry a blocked operation
 
-If `r.send(ready)` itself returns [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), you are responsible for retrying. `zh3` retains neither the input nor the callback. Retry the full operation as shown below. A readiness notification reserves no capacity.
+If `SendWhen` itself returns [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), a previous command is still pending. The refused call retains no input and schedules no callback. Retry the entire body after the previous command succeeds. A readiness notification reserves no capacity.
 
 | Operation | When to retry |
 | --- | --- |
@@ -278,6 +296,7 @@ If `r.send(ready)` itself returns [`iox.ErrWouldBlock`](https://pkg.go.dev/code.
 | `Session.Open` | In `OnStreamAvailable`, using the same `uni` value. |
 | `Session.Drain`, `Session.Close` | In the session’s `OnControlReady`. |
 | `Conn.GoAway`, `Exchange.SetPriority` | In the connection’s `OnControlReady`. |
+| `Exchange.Datagram`, `Session.Datagram` | Reuse the input immediately. No callback follows. The application decides whether to try again. |
 
 For an outgoing connection, pass the `Opening` to `b.Dial`. If `b.Accept` or `b.Dial` fails, reuse the `Opening` or release it with `Opening.Close`.
 
@@ -287,7 +306,7 @@ Received fields and data are valid only during the callback. Copy anything you n
 
 ## WebTransport sessions
 
-The loopback client sends GET in `OnOpen`. Before it sends extended CONNECT, it checks the server’s settings in `OnSettings`.
+The loopback client sends GET in `OnOpen`. It waits until `OnSettings` confirms `Connect`, `Datagram` and `WebTransport` before sending Extended CONNECT.
 
 The loopback example configures a [WebTransport handler](webtransport/session.go) on each endpoint. The server checks the path `/session` and the `Origin` header in `Allow`, then accepts CONNECT in `OnHeaders` with a `200` response that omits `Content-Type` and `Content-Length`.
 
