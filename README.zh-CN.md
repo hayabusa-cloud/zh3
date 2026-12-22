@@ -8,40 +8,42 @@
 
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
+纯 Go 实现的 HTTP/3 和 WebTransport，基于 Linux 的 `io_uring`。
+
 ## 概述
 
-`zh3` 用纯 Go 实现 HTTP/3 和 WebTransport，适用于 Linux 客户端和服务器。多个并发 HTTP 请求和一个 WebTransport 会话可以共用同一条 QUIC 连接。
+`zh3` 是一个用 Go 编写的协议栈，在 QUIC 上实现了 HTTP/3 和 WebTransport。每条连接可并发处理多个 HTTP 请求，并承载一个 WebTransport 会话。
 
-例如，客户端可以在发送 `GET /ready` 的同时建立 WebTransport 会话，用于接收实时更新。一旦触发 `OnSession`，客户端就可以使用该会话，无需等到 HTTP 响应接收完毕。
+例如，监控服务可以通过 WebTransport 持续发送温度读数，同时通过 HTTP/3 响应 `GET /ready`。这两项工作由同一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环调度。它还负责驱动 [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 传输层，在 Linux 上通过 `io_uring` 收发 UDP 数据报。
 
-[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 提供 QUIC 传输。一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环通过 `io_uring` 收发 UDP 数据报，并执行应用的回调。回调应尽快返回，以便其他流继续传输数据。
+如果 `GET /ready` 需要先检查服务能否接受新任务，检查耗时可能超过采样间隔。处理函数可以保存下一步操作并返回，让事件循环继续发送读数。结果到达后，应用在同一个事件循环中继续处理请求。
 
 ## 安装
 
 需要 Go 1.27 或更高版本，以及启用了 `io_uring` 的 Linux 6.18 或更高版本。arm64 的默认构建要求处理器支持 FEAT_LSE2。启用 Go 的 FIPS 140 模式时，[`Binding.Prepare`](agents/connection.md) 会返回错误。
 
-如需在自己的 Go 模块中使用 zh3，请运行 `go get code.hybscloud.com/zh3`。如果已经克隆了仓库，可以直接运行下面的示例。
+要在 Go 模块中引入 `zh3`，请运行 `go get code.hybscloud.com/zh3`。要试用示例，请克隆 [`zh3` 仓库](https://github.com/hayabusa-cloud/zh3)，然后在仓库根目录下运行以下命令。
 
-## 同时运行客户端和服务器
+## 在本地测试服务器
 
-在仓库根目录运行[回环示例](examples/loopback/main_linux.go)。示例让客户端和服务器共用一个 UDP 套接字，并自动生成临时 TLS 证书。
+[回环示例](examples/loopback/main_linux.go)会生成临时 TLS 证书，并在同一个 UDP 套接字上启动服务器和测试客户端。程序会检查 `GET /ready` 的响应，并尝试在 `/session` 上建立 WebTransport 会话。
 
 ```sh
 GOWORK=off go run ./examples/loopback
 ```
 
-客户端发送 `GET /ready` 请求，并在 `/session` 上建立 WebTransport 会话。两项操作都成功后，程序输出以下两行并退出。
+接收 GET 响应和建立会话的先后顺序不固定。两项操作都成功后，程序输出以下内容并退出。
 
 ```text
 GET /ready 200 ready
 WebTransport session established
 ```
 
-客户端在 `OnHeaders` 中检查 HTTP 状态码，在 `OnData` 中收集正文，并在 `OnEnd` 报告成功时确认正文为 `ready`。会话既可能在这项检查之前建立，也可能在之后建立。
+`OnOpen` 报告连接成功后，客户端即可发送 GET 请求。要建立 WebTransport 会话，客户端还需等到 `OnSettings` 确认服务器支持 `Connect`、`Datagram` 和 `WebTransport`，再发送扩展 CONNECT 请求。
 
 ## 启动 WebTransport 服务器
 
-如需从独立的客户端连接服务器，请在运行同一示例时指定证书和私钥。做本地测试时，可用 OpenSSL 3 在临时目录中为 `loopback.test` 生成一张有效期为一天的证书。最后一条命令会打印证书路径，供配置客户端时使用。
+指定证书和私钥后，同一个程序就能单独作为服务器运行。做本地测试时，可用 OpenSSL 3 在临时目录中为 `loopback.test` 创建有效期为一天的证书。最后一条命令会输出证书路径。
 
 ```sh
 demo=$(mktemp -d) &&
@@ -51,7 +53,9 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-在同一终端中，从仓库根目录启动服务器。如果已有 `loopback.test` 的证书，可通过 `-cert` 和 `-key` 指定自己的证书和私钥文件。
+如果已有 `loopback.test` 的证书，只需运行 `demo=$(mktemp -d)` 创建示例目录，并在两条启动命令中将 `-cert` 和 `-key` 的值换成自己的文件路径。
+
+在同一个终端会话中启动服务器。
 
 ```sh
 GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem"
@@ -63,21 +67,21 @@ GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem
 Listening on 127.0.0.1:4433
 ```
 
-使用支持 WebTransport 草案第 17 版的客户端，并将其配置为信任该证书。以 `loopback.test` 作为 TLS 服务器名连接到 `127.0.0.1:4433`，然后携带 `Origin: https://loopback.test` 在 `/session` 上建立会话。例如，可以发送一个内容为 `ping` 的数据报。服务器对每个数据报只尝试回送一次。
+要测试回送功能，请使用支持 WebTransport 草案第 17 版并信任测试证书的客户端。以 `loopback.test` 作为 TLS 服务器名连接到 `127.0.0.1:4433`，携带 `Origin: https://loopback.test` 在 `/session` 上建立会话，然后发送内容为 `ping` 的数据报。服务器会尝试回送一次。
 
 ## 将 zh3 挂载到 urex
 
-在这个示例中，`serve(ctx, cfg)` 为 QUIC 绑定 UDP 套接字，并启动 urex 事件循环。
+要在自己的应用中提供这两条路由，请在同一个 `zh3.Config` 中配置处理函数。下面的 `serve(ctx, cfg)` 通过 `zh3.Binding` 将 HTTP/3 和 QUIC 接入 urex 事件循环。
 
-1. 创建运行时之前，用 `urex.Apply` 挂载 `b.Middleware()`，同时注册 QUIC 和 HTTP/3。
-2. 调用 `sock.ListenUDP4` 打开套接字。`b.BindFD` 成功后，运行时接管套接字，并在退出时将其关闭。
-3. 调用 `b.Prepare(cfg)` 为一次握手分配资源。`b.Accept(opening)` 注册成功后，`zh3` 接管这些资源。该调用立即返回，无需等待客户端连接。
-4. 调用 `rt.Run(ctx)` 启动 urex，在当前 goroutine 中运行事件循环。
+1. 用 `zh3.NewBinding` 创建绑定。在调用 `urex.NewRuntime` 之前，先用 `urex.Apply` 挂载 `b.Middleware()`。
+2. 用 `sock.ListenUDP4` 绑定 UDP 套接字。`b.BindFD` 成功后，运行时接管套接字，并在退出时将其关闭。
+3. 用 `b.Prepare(cfg)` 为一次握手分配资源。`b.Accept(opening)` 成功后，`zh3` 接管这些资源，调用立即返回，无需等待客户端连接。
+4. 调用 `rt.Run(ctx)`，在当前 goroutine 中启动事件循环。
 
 <details>
 <summary>查看完整的 Go 服务器代码</summary>
 
-将程序保存为 `main.go`，放在临时目录中与证书相同的位置。示例使用较小的环形队列和 256 KiB 的注册缓冲区，以减少锁定的内存。
+将程序保存到 `$demo` 目录下，文件名为 `main.go`。示例使用较小的环形队列和 256 KiB 的注册缓冲区，以减少锁定的内存。
 
 ```go
 package main
@@ -225,15 +229,92 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-如果建连失败，`OnOpen` 会取消上下文。建连成功后，`OnClose` 会在连接关闭时取消上下文。回调应避免阻塞，以便事件循环继续处理 I/O。
+握手失败时，服务器在 `OnOpen` 中取消上下文。握手成功后，则在连接关闭时由 `OnClose` 取消上下文。`rt.Run(ctx)` 返回后，`defer rt.Shutdown()` 会释放运行时资源。
 
-对于 WebTransport，`Allow` 在 `OnHeaders` 收到 CONNECT 请求前检查路径和来源。服务器以 `200` 响应并保持流打开。对于 `GET /ready`，`sendReady` 在响应头发送成功后发送正文，随后 `finish` 将 FIN 加入队列。对于其他进入该处理器的请求，服务器返回 `404`。
+每个请求都有独立的 `zh3.Exchange`。处理 `GET /ready` 时，`handleHeaders` 将 `sendReady` 作为回调传给 `x.Headers`。响应头写入成功后，`sendReady` 调用 `x.Send`，传入正文和下一个回调 `finish`。QUIC 接受全部正文后，`finish` 将 FIN 加入队列，标记响应结束。
+
+## WebTransport 会话
+
+对于 `/session`，服务器会在整个会话期间保持 CONNECT 流打开。[WebTransport 处理器](webtransport/session.go)在 `Allow` 中检查路径和 `Origin`。检查通过后，`OnHeaders` 返回不含 `Content-Type` 和 `Content-Length` 的 `200` 响应，接受 CONNECT 请求。其他进入 `handleHeaders` 的请求会收到 `404`。
+
+若未设置 `Allow` 或它返回 `false`，`zh3` 会直接返回 `403`，不会调用服务器的 `OnHeaders` 或 `OnEnd`。若服务器在 `OnHeaders` 中拒绝 CONNECT，仍会收到 `OnEnd` 回调。两种情况下，服务器都会丢弃提前收到的会话数据，客户端仍可通过 `OnData` 读取 HTTP 响应正文。
+
+CONNECT 成功后，`OnSession` 会收到一个可立即使用的会话，即使此时 `GET /ready` 尚未完成。
+
+如果下一次采样可以替代丢失的读数，就适合用数据报传送实时读数。`s.Datagram` 只尝试发送一次，成功时会复制数据，因此 `OnDatagram` 可以直接回送借用的字节切片。
+
+### 通过流发送测量值
+
+要完整传送第一个读数，可以打开一条[单向发送流](agents/webtransport.md#streams-and-datagrams)，用 FIN 标记读数的结束。此时仍可继续回送数据报。
+
+将下面的代码放在 `main` 中的 `err = serve(ctx, cfg)` 之前。这样，`b.Prepare` 复制处理器时，两个回调都已经设置好了。
+
+```go
+reading := []byte("temp_c=21.5\n")
+sendReading := func(s webtransport.Session) {
+	stream, err := s.Open(true)
+	if err != nil {
+		return
+	}
+
+	done := func(st webtransport.Stream, _ int, err error) {
+		if err != nil || st.Finish(nil) != nil {
+			_ = st.Reset(1)
+		}
+	}
+	if err := stream.Send(reading, done); err != nil {
+		_ = stream.Reset(1)
+	}
+}
+cfg.WebTransport.OnSession = sendReading
+cfg.WebTransport.OnStreamAvailable = func(s webtransport.Session, uni bool) {
+	if uni {
+		sendReading(s)
+	}
+}
+```
+
+如果 `s.Open(true)` 返回 `iox.ErrWouldBlock`，`sendReading` 就将控制权交还给事件循环。`OnStreamAvailable` 在 `uni` 为真时再次调用它。若打开流时发生其他错误，则跳过本次读数。若要在同一条流上接收回复，请用 `s.Open(false)` 打开双向流。
+
+如果 `stream.Send` 返回 `nil`，请保持 `reading` 的内容不变，直到 `done` 返回。发送成功后，`done` 调用 `Finish` 将该流的 FIN 加入队列，会话仍保持打开。若发送或结束流失败，示例会调用 `Reset(1)`。
+
+对端通过 `OnStream` 获取新流，在 `webtransport.Handler.OnData` 中收集这条流的字节。一次发送的数据可能分多次交付。`OnEnd` 报告成功时，拼接出的完整读数应为 `temp_c=21.5\n`。
+
+### 关闭流或会话
+
+在双向流上，`Reset` 结束发送，`Stop` 停止交付接收的数据。例如，若 `Reset(31)` 和 `Stop(32)` 均成功，尚未完成的发送会触发一次回调，报告已接受的字节数和 `webtransport.ResetError(31)`。`OnEnd` 则报告 `webtransport.ResetError(32)`。即使连接在回调执行前关闭，这两个结果也不会改变。
+
+`Reset` 成功后，再次发送或调用 `Reset` 都会返回 `zh3.ErrClosed`。`Session.Close` 一旦成功，便无法再通过该会话打开流或发送数据报。对应的 CONNECT 交换也不再接受新的数据报发送请求。
+
+## 异步检查服务是否就绪
+
+目前，`handleHeaders` 收到 `GET /ready` 后会立即响应。如果需要[先检查能否接受新任务](agents/ready.md)，可以让处理函数在检查期间先返回，以便事件循环继续发送读数。
+
+对于进程内的检查，用 `ep, checker := sess.New()` 创建[一对端点](https://pkg.go.dev/code.hybscloud.com/sess)。检查方通过 `checker` 发送结果，处理函数通过 `ep` 接收。每对端点同一时间只处理一次检查。
+
+在 `OnHeaders` 处理 `GET /ready` 的分支中，[准备接收操作](https://pkg.go.dev/code.hybscloud.com/takt)并尝试读取一次。如果结果尚未到达，`pending` 会记录[从哪里继续执行](https://pkg.go.dev/code.hybscloud.com/kont)。
+
+```go
+receive := kont.ExprPerform(sess.Recv[bool]{})
+_, pending := takt.Step(receive)
+available, next, err := sess.Advance(ep, pending)
+```
+
+- 如果 `err` 为 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，`next` 就是原来的 `pending`。将它与 `x` 和 `ep` 一起保存，直接返回，暂不调用 `x.Headers`。通过 `checker` 执行 `sess.Send[bool]` 成功后，通知 urex 事件循环，在循环中重试 `sess.Advance(ep, pending)`。
+- 如果 `err` 为 `nil`，接收已完成。`available` 保存检查结果，`next` 为 `nil`。
+
+客户端可能在检查完成前就发完了请求。在服务器端，`OnEnd(x, nil)` 表示请求已接收完毕。此时仍可发送响应。若要放弃检查，请在事件循环中调用 `pending.Discard()`，并在复用这对端点前读走迟到的结果。
+
+即使检查通过，结果到达前服务也可能已停止接受新任务。收到检查结果或停止接受新任务时，都要执行 `state = state.Step(event)` 来更新[就绪状态](https://pkg.go.dev/code.hybscloud.com/tempo)。只有检查通过且服务仍接受新任务时，`state.Observe()` 才应返回真。
 
 ## 仅在检查结果有效时发送响应
 
-假设 `200` 响应头已进入发送队列，这时服务停止接受新请求。虽然无法再将状态码改为 `503`，但仍可停止发送 `ready` 的剩余字节。使用 `SendWhen` 可以在每次尝试写入前检查服务是否仍然就绪。
+检查完成后，在调用 `x.Headers` 之前，根据 `state.Observe()` 的结果选择状态码。
 
-在 `handleHeaders` 处理 `GET /ready` 的分支中，先创建 `r := &reply{x: x}`，再设置 `status, done = "200", r.sendReady`。将 `r` 与该请求的就绪检查关联起来。如果检查结果失效，请在 urex 事件循环中调用 `r.invalidate()`。
+- 若结果为假，发送 `503`，并传入回调 `finish`，直接结束响应，不发送正文。
+- 若结果为真，发送 `200`。创建 `r := &reply{x: x}`，将传给 `x.Headers` 的 `sendReady` 换成 `r.sendReady`。
+
+一旦 `zh3` 接受了响应头，状态码就无法更改。对于 `200` 响应，如果服务不再接受新任务，仍可用 `SendWhen` 停止发送剩余的字节。将 `r` 保存在请求状态中，并在服务不再就绪时通过 urex 事件循环调用 `r.invalidate()`。
 
 ```go
 type reply struct {
@@ -263,11 +344,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-`r.sendReady` 只在响应头发送成功后提交正文。如果 `SendWhen` 拒绝本次发送，示例会取消该请求和响应。如果返回 `nil`，则由 zh3 负责重试。请保持 `ready` 的内容不变，直到 `r.done` 返回。若未指定回调，则需保持到连接关闭。
+响应头写入成功后，`r.sendReady` 才会提交正文。如果 `SendWhen` 拒绝本次发送，示例会取消该请求和响应。若返回 `nil`，则由 `zh3` 负责重试。请保持 `ready` 的内容不变，直到 `r.done` 返回。若未指定回调，则需保持到连接关闭。
 
-[cove](https://pkg.go.dev/code.hybscloud.com/cove) 条件在每次尝试写入前检查 `r.stale`。只要发送尚未完成，即使没有新数据包到达，`Recheck` 也会安排事件循环重新检查该条件。
+每次尝试写入前，`SendWhen` 都会判断[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current` 是否成立。示例中的 `r.invalidate()` 会设置 `r.stale` 并调用 `Recheck`，即使没有新的数据包到达，也能安排下一次检查。如果 `current` 直接读取 `state.Observe()`，请在状态变化后调用 `Recheck`。
 
-例如，QUIC 先接受两个字节的 DATA 帧头，再接受正文中的 `re`，并向 zh3 返回 `(2, iox.ErrWouldBlock)`。只剩下 `ady` 待写入。服务器只收到一次结果回调，获知本地累计接受的正文字节数。
+例如，假设 QUIC 先接受了两字节的 DATA 帧头，再接受 `re`，随后向 `zh3` 返回 `(2, iox.ErrWouldBlock)`。此时只剩下 `ady`。结果回调只执行一次，报告的字节数仅包含正文。
 
 | 后续事件 | 结果回调 | 服务器操作 |
 | --- | --- | --- |
@@ -275,7 +356,7 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 | 下次尝试时检查结果已失效。 | `r.done(x, 2, zh3.RequestCancelled)` | 记录 2，停止发送。 |
 | `x.SetDeadline` 设置的截止时间先到。 | `r.done(x, 2, context.DeadlineExceeded)` | 记录 2，停止发送。 |
 
-客户端仍需收到完整的响应正文。如果只收到 `re`，随后流就被重置，客户端不能仅凭之前的 `200` 判断服务已就绪。
+这个字节数反映的是本地发送进度。回环示例中的客户端在 `OnHeaders` 中检查状态码，在 `OnData` 中收集正文。只有 `OnEnd` 报告成功且完整正文为 `ready` 时，才能确认服务就绪。若收到 `200` 和 `re` 后流被重置，则不能得出这一结论。
 
 [条件发送测试](lifetime_linux_test.go)让模拟的写入器在接受 `re` 后暂停，随后恢复写入或撤销发送许可。[进度测试](internal/wire/progress_test.go)在每个可能的分割点核对帧和正文的字节数。以下两项测试都无需打开套接字。
 
@@ -283,11 +364,16 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
 
-这些测试使用 [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) 统计字节数，用 [takt](https://pkg.go.dev/code.hybscloud.com/takt) 推进由 [kont](https://pkg.go.dev/code.hybscloud.com/kont) 挂起的操作。单独的 [sess](https://pkg.go.dev/code.hybscloud.com/sess) 接收操作展示了为何本地发送成功后接收方仍可能处于等待状态。详见[条件响应指南](agents/ready.md)。
+`TestGuardedReady` 还会检查队列为空时 `sess.Advance` 是否保留原来的接收操作。发送方提供数据后，同一个接收操作就能完成。
 
 ## 重试受阻的操作
 
-如果 `SendWhen` 本身返回 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，说明上一条命令仍未完成。zh3 不会保留本次调用的输入，也不会触发相应的回调。请在上一条命令成功后重试发送整个正文。就绪通知不会预留容量。
+根据 `SendWhen` 的返回值，即可判断由谁负责重试。
+
+- 返回 `nil` 时，`zh3` 已经接管本次写入。恢复写入时，如果检查仍然通过，`zh3` 只发送剩余的 `ady`。
+- 返回 `iox.ErrWouldBlock` 时，上一条命令尚未完成。本次调用不会保留输入，也不会触发回调。请等上一条命令成功后重试发送完整的 `ready`。
+
+每种操作都有相应的重试时机。收到通知并不意味着系统已预留容量。
 
 | 操作 | 重试时机 |
 | --- | --- |
@@ -302,23 +388,17 @@ GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wi
 
 当 HTTP 请求和 WebTransport 流都可以发起时，`zh3` 会[按登记等待的先后顺序通知调用方](wake_linux_test.go)。使用相同的 `uni` 值多次调用 `Session.Open` 时，若调用一直受阻，只登记一次等待，并保留最初的位置。
 
-收到的字段和数据仅在回调期间有效。如需保留，请先复制。`OnData` 应返回实际消费的字节数。若返回值小于输入长度，该流将暂停交付数据，直到调用 `Resume`。
+接收的字段和数据仅在回调期间有效。如需保留，请先复制。`OnData` 应返回实际消费的字节数。若返回值小于输入长度，该流将暂停交付数据。可以继续接收时，在事件循环中调用 `Resume`。
 
-## WebTransport 会话
+## 同时服务多个客户端
 
-回环示例中的客户端在 `OnOpen` 中发送 GET 请求。等到 `OnSettings` 确认服务器支持 `Connect`、`Datagram` 和 `WebTransport` 后，客户端才会发送扩展 CONNECT 请求。
+示例中的唯一一条连接关闭时，事件循环也会停止。要同时服务多个客户端，请让 urex 上下文在服务运行期间始终有效。在 `OnOpen` 中处理连接建立失败的情况，在 `OnClose` 中释放该连接的资源，保留共享上下文。
 
-回环示例在两端都配置了 [WebTransport 处理器](webtransport/session.go)。服务器在 `Allow` 中检查路径是否为 `/session`，并核对 `Origin` 请求头。检查通过后，服务器在 `OnHeaders` 中返回不含 `Content-Type` 和 `Content-Length` 的 `200` 响应，接受 CONNECT 请求。
+例如，设置 `zh3.Options{Connections: 2, Streams: 2}` 后，等待建立和已经建立的连接合计最多两条。为每个连接槽位调用 `b.Prepare(cfg)`，再将返回的对象传给 `b.Accept(opening)`。若建立失败，槽位在 `OnOpen` 返回后释放。若建立成功，槽位在 `OnClose` 返回后释放。接收下一个客户端时，需要重新准备连接。
 
-若未设置 `Allow` 或它返回 `false`，`zh3` 会直接返回 `403`，不会调用服务器的 `OnHeaders` 或 `OnEnd`。若服务器在 `OnHeaders` 中拒绝 CONNECT，仍会收到 `OnEnd` 回调。两种情况下，服务器都会丢弃提前收到的会话数据，客户端仍可通过 `OnData` 读取 HTTP 响应正文。
+在同一条连接上，即使 `GET /ready` 和 CONNECT 占用了两个 HTTP 请求槽位，只要对端的 QUIC 限制允许，服务器仍可打开最多两条 WebTransport 流。单向发送流和双向流共用这份独立的配额。
 
-CONNECT 成功后，使用传给 `OnSession` 的会话。调用 `Open(false)` 可打开双向流，调用 `Open(true)` 可打开仅供本端发送的单向流。每个数据报只尝试发送一次，不保证送达。调用返回后即可复用输入缓冲区。
-
-`s.Datagram` 接受发送请求后会在返回前复制数据，因此 `OnDatagram` 可以直接传入借用的字节切片。
-
-在双向流上，`Reset` 结束发送，`Stop` 停止交付接收的数据。例如，若 `Reset(31)` 和 `Stop(32)` 均成功，尚未完成的发送会触发一次回调，报告已接受的字节数和 `webtransport.ResetError(31)`。`OnEnd` 则报告 `webtransport.ResetError(32)`。即使连接在回调执行前关闭，这两个结果也不会改变。
-
-`Reset` 成功后，再次发送或调用 `Reset` 都会返回 `zh3.ErrClosed`。`Session.Close` 一旦成功，便无法再通过该会话打开流或发送数据报。对应的 CONNECT 交换也不再接受新的数据报发送请求。
+要[逐步关闭连接](agents/connection.md#drain-before-closing)，可用 `Conn.GoAway` 限制新的 HTTP 请求，用 `Session.Drain` 通知对端准备结束会话。待进行中的工作完成后，调用 `Conn.Close`。
 
 ## 协议支持
 

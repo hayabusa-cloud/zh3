@@ -8,40 +8,42 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
 
+HTTP/3 y WebTransport en Go puro con `io_uring` en Linux.
+
 ## Descripción general
 
-`zh3` implementa HTTP/3 y WebTransport en Go puro para clientes y servidores Linux. Una misma conexión QUIC puede transportar varias solicitudes HTTP simultáneas y una sesión de WebTransport.
+`zh3` es una implementación en Go de HTTP/3 y WebTransport sobre QUIC. Cada conexión admite varias solicitudes HTTP simultáneas y una sesión de WebTransport.
 
-Por ejemplo, un cliente puede enviar `GET /ready` mientras abre una sesión para recibir actualizaciones en tiempo real. En cuanto se ejecuta `OnSession`, el cliente puede usar la sesión aunque todavía esté recibiendo la respuesta HTTP.
+Por ejemplo, un servicio de monitorización puede transmitir lecturas de temperatura por WebTransport mientras responde a `GET /ready` por HTTP/3. Ambos manejadores se ejecutan en el mismo bucle de eventos de [urex](https://pkg.go.dev/code.hybscloud.com/urex), que gestiona el transporte [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) y utiliza `io_uring` para la E/S UDP en Linux.
 
-[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) proporciona el transporte QUIC. Un único bucle de eventos de [urex](https://pkg.go.dev/code.hybscloud.com/urex) gestiona la E/S UDP mediante `io_uring` y ejecuta los callbacks de la aplicación. Procura que cada callback termine pronto para que los demás flujos puedan avanzar.
+La comprobación de capacidad de `GET /ready` puede durar más que el intervalo entre dos lecturas. El manejador puede guardar el siguiente paso y devolver el control al bucle para que siga enviando lecturas. Cuando llega el resultado, la aplicación reanuda el procesamiento de la solicitud en el mismo bucle.
 
 ## Instalación
 
 Se requiere Go 1.27 o posterior y Linux 6.18 o posterior con `io_uring` habilitado. La compilación predeterminada para arm64 requiere FEAT_LSE2. Si el modo FIPS 140 de Go está activo, [`Binding.Prepare`](agents/connection.md) devuelve un error.
 
-Para añadir zh3 a tu propio módulo de Go, ejecuta `go get code.hybscloud.com/zh3`. Si ya has clonado el repositorio, puedes probar directamente el ejemplo siguiente.
+Para añadir `zh3` a tu módulo de Go, ejecuta `go get code.hybscloud.com/zh3`. Para probar los ejemplos, clona el [repositorio de `zh3`](https://github.com/hayabusa-cloud/zh3) y ejecuta los comandos siguientes desde la raíz del repositorio.
 
-## Ejecutar el cliente y el servidor juntos
+## Probar el servidor en local
 
-Ejecuta el [ejemplo local](examples/loopback/main_linux.go) desde la raíz del repositorio. El cliente y el servidor comparten un socket UDP y el programa genera un certificado TLS temporal.
+El [ejemplo de bucle local](examples/loopback/main_linux.go) genera un certificado TLS temporal e inicia un servidor y un cliente de prueba que comparten un socket UDP. Comprueba la respuesta a `GET /ready` y el establecimiento de una sesión de WebTransport en `/session`.
 
 ```sh
 GOWORK=off go run ./examples/loopback
 ```
 
-El cliente envía `GET /ready` y abre una sesión de WebTransport en `/session`. Cuando ambas operaciones terminan con éxito, el programa muestra estas dos líneas y finaliza.
+El cliente puede recibir la respuesta a GET y establecer la sesión en cualquier orden. Una vez que ambas operaciones se completan correctamente, el programa muestra estas líneas y finaliza.
 
 ```text
 GET /ready 200 ready
 WebTransport session established
 ```
 
-El cliente comprueba el estado HTTP en `OnHeaders`, reúne los datos del cuerpo en `OnData` y verifica que el cuerpo sea `ready` cuando `OnEnd` indica que la recepción ha terminado con éxito. La sesión puede abrirse antes o después de esa comprobación.
+El cliente envía GET en cuanto `OnOpen` indica que se ha establecido la conexión. Para abrir la sesión de WebTransport, espera a que `OnSettings` confirme `Connect`, `Datagram` y `WebTransport` antes de enviar una solicitud CONNECT extendida.
 
 ## Iniciar un servidor WebTransport
 
-Para conectarte desde otro proceso, ejecuta el mismo ejemplo con un certificado y su clave privada. Para hacer una prueba local, usa OpenSSL 3 para generar en un directorio temporal un certificado para `loopback.test` válido durante un día. El último comando muestra la ruta del certificado que necesitarás para configurar el cliente.
+Si le proporcionas un certificado y una clave privada, el mismo programa se ejecuta como servidor independiente. Para una prueba local, usa OpenSSL 3 para crear en un directorio temporal un certificado válido durante un día para `loopback.test`. El último comando muestra la ruta del certificado.
 
 ```sh
 demo=$(mktemp -d) &&
@@ -51,7 +53,9 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-En la misma terminal, inicia el servidor desde la raíz del repositorio. Si ya tienes un certificado para `loopback.test`, indica tus propios archivos con `-cert` y `-key`.
+Si ya tienes un certificado para `loopback.test`, basta con ejecutar `demo=$(mktemp -d)` para crear el directorio del ejemplo. En ambos comandos de arranque, usa las rutas de tus archivos en `-cert` y `-key`.
+
+Inicia el servidor en la misma terminal.
 
 ```sh
 GOWORK=off go run ./examples/loopback -cert "$demo/cert.pem" -key "$demo/key.pem"
@@ -63,21 +67,21 @@ El servidor muestra su dirección UDP y espera una sola conexión. Finaliza cuan
 Listening on 127.0.0.1:4433
 ```
 
-Usa un cliente compatible con el borrador 17 de WebTransport y configúralo para que confíe en el certificado. Conéctate a `127.0.0.1:4433` con `loopback.test` como nombre del servidor TLS y abre una sesión en `/session` con la cabecera `Origin: https://loopback.test`. Por ejemplo, envía un datagrama con el texto `ping`. El servidor intenta devolver cada datagrama una sola vez.
+Para probar el eco, usa un cliente compatible con el borrador 17 de WebTransport que confíe en el certificado. Conéctate a `127.0.0.1:4433` con `loopback.test` como nombre del servidor TLS, abre una sesión en `/session` con la cabecera `Origin: https://loopback.test` y envía un datagrama con el texto `ping`. El servidor intenta devolverlo una sola vez.
 
 ## Integrar zh3 en urex
 
-En este ejemplo, `serve(ctx, cfg)` enlaza un socket UDP para QUIC e inicia el bucle de eventos de urex.
+Para atender ambas rutas en tu aplicación, configura sus manejadores en un mismo `zh3.Config`. La función `serve(ctx, cfg)` que aparece a continuación usa `zh3.Binding` para integrar HTTP/3 y QUIC en el bucle de eventos de urex.
 
-1. Antes de crear el runtime, aplica `b.Middleware()` con `urex.Apply` para registrar tanto QUIC como HTTP/3.
-2. Abre el socket con `sock.ListenUDP4`. Si `b.BindFD` tiene éxito, el runtime se hace cargo del socket y lo cierra al finalizar.
-3. Prepara una negociación con `b.Prepare(cfg)`. Si `b.Accept(opening)` tiene éxito, transfiere los recursos a `zh3` y retorna sin esperar a que se conecte un cliente.
-4. Llama a `rt.Run(ctx)` para iniciar urex y ejecutar el bucle de eventos en la goroutine que realiza la llamada.
+1. Crea la instancia con `zh3.NewBinding`. Aplica `b.Middleware()` con `urex.Apply` antes de llamar a `urex.NewRuntime`.
+2. Vincula un socket UDP a una dirección local con `sock.ListenUDP4`. Si `b.BindFD` tiene éxito, el runtime se hace cargo del socket y lo cierra al finalizar.
+3. Prepara una negociación con `b.Prepare(cfg)`. Si `b.Accept(opening)` tiene éxito, transfiere los recursos a `zh3` y devuelve el control sin esperar a que se conecte un cliente.
+4. Llama a `rt.Run(ctx)` para iniciar el bucle de eventos en la goroutine que realiza la llamada.
 
 <details>
 <summary>Ver el código completo del servidor en Go</summary>
 
-Guarda el programa como `main.go` junto al certificado en el directorio temporal. El anillo pequeño y los 256 KiB de búferes registrados limitan el uso de memoria bloqueada.
+Guarda el programa como `main.go` en `$demo`. El anillo pequeño y los 256 KiB de búferes registrados limitan el uso de memoria bloqueada.
 
 ```go
 package main
@@ -225,15 +229,92 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-Si no se puede establecer la conexión, `OnOpen` cancela el contexto. Si se establece, `OnClose` cancela el contexto cuando se cierra la conexión. Evita bloquear los callbacks para que el bucle pueda seguir procesando la E/S.
+El servidor cancela el contexto en `OnOpen` si falla la negociación, o en `OnClose` cuando se cierra una conexión ya establecida. Cuando `rt.Run(ctx)` devuelve el control, `defer rt.Shutdown()` libera los recursos del runtime.
 
-Para WebTransport, `Allow` comprueba la ruta y el origen antes de que `OnHeaders` reciba CONNECT. El servidor responde con `200` y mantiene abierto el flujo. Para `GET /ready`, `sendReady` envía el cuerpo después de las cabeceras y luego `finish` pone FIN en la cola. Las demás solicitudes que llegan al manejador reciben `404`.
+Cada solicitud tiene su propio `zh3.Exchange`. Para `GET /ready`, `handleHeaders` pasa `sendReady` a `x.Headers`. Una vez escritas las cabeceras, `sendReady` llama a `x.Send` con el cuerpo y el siguiente callback, `finish`. Cuando QUIC acepta el cuerpo, `finish` pone FIN en la cola para marcar el final de la respuesta.
+
+## Sesiones de WebTransport
+
+En `/session`, el servidor mantiene abierto el flujo CONNECT durante toda la sesión. El [manejador de WebTransport](webtransport/session.go) comprueba la ruta y la cabecera `Origin` en `Allow`. Si se permite la solicitud, `OnHeaders` acepta CONNECT con una respuesta `200` sin `Content-Type` ni `Content-Length`. Las demás solicitudes que llegan a `handleHeaders` reciben un `404`.
+
+Si `Allow` no se ha configurado o devuelve `false`, `zh3` responde con `403` sin llamar a `OnHeaders` ni a `OnEnd` en el servidor. Si el servidor rechaza CONNECT en `OnHeaders`, sí recibe `OnEnd`. En ambos casos, el servidor descarta los datos de sesión recibidos por adelantado y el cliente puede leer el cuerpo de la respuesta HTTP en `OnData`.
+
+Una vez aceptada la solicitud CONNECT, `OnSession` recibe una sesión que ya se puede usar aunque `GET /ready` siga pendiente.
+
+Los datagramas son útiles para las lecturas en tiempo real cuando una nueva muestra puede suplir la pérdida de la anterior. `s.Datagram` hace un solo intento de envío y copia los datos si los acepta. Así, `OnDatagram` puede devolver directamente los bytes recibidos.
+
+### Enviar una medición por un flujo
+
+Para transmitir la primera lectura completa, abre un [flujo de solo envío](agents/webtransport.md#streams-and-datagrams) y marca el final de la lectura con FIN. El eco de datagramas sigue activo.
+
+Añade este bloque en `main` justo antes de `err = serve(ctx, cfg)`. Así, ambos callbacks ya estarán registrados cuando `b.Prepare` copie el manejador.
+
+```go
+reading := []byte("temp_c=21.5\n")
+sendReading := func(s webtransport.Session) {
+	stream, err := s.Open(true)
+	if err != nil {
+		return
+	}
+
+	done := func(st webtransport.Stream, _ int, err error) {
+		if err != nil || st.Finish(nil) != nil {
+			_ = st.Reset(1)
+		}
+	}
+	if err := stream.Send(reading, done); err != nil {
+		_ = stream.Reset(1)
+	}
+}
+cfg.WebTransport.OnSession = sendReading
+cfg.WebTransport.OnStreamAvailable = func(s webtransport.Session, uni bool) {
+	if uni {
+		sendReading(s)
+	}
+}
+```
+
+Si `s.Open(true)` devuelve `iox.ErrWouldBlock`, `sendReading` devuelve el control al bucle de eventos. `OnStreamAvailable` vuelve a llamar a esta función cuando `uni` es verdadero. Ante otros errores de apertura, el ejemplo omite esa lectura. Para recibir una respuesta por el mismo flujo, abre uno bidireccional con `s.Open(false)`.
+
+Si `stream.Send` devuelve `nil`, mantén `reading` intacto hasta que termine `done`. Si el envío tiene éxito, `done` llama a `Finish` para poner FIN en la cola de ese flujo. La sesión sigue abierta. Si falla el envío o el cierre del flujo, el ejemplo llama a `Reset(1)`.
+
+En el otro extremo, `OnStream` identifica el flujo entrante. Reúne sus bytes en `webtransport.Handler.OnData`. Un solo envío puede dar lugar a varios callbacks. Cuando `OnEnd` indique que la recepción terminó correctamente, la lectura completa debe ser `temp_c=21.5\n`.
+
+### Cerrar un flujo o una sesión
+
+En un flujo bidireccional, `Reset` termina el envío y `Stop` interrumpe la entrega de datos recibidos. Por ejemplo, si `Reset(31)` y `Stop(32)` tienen éxito, el callback del envío pendiente se ejecuta una sola vez con el número de bytes aceptados y `webtransport.ResetError(31)`. `OnEnd` recibe `webtransport.ResetError(32)`. Ambos resultados se conservan aunque la conexión se cierre antes de que se ejecuten los callbacks.
+
+Si `Reset` tiene éxito, los nuevos envíos y las llamadas posteriores a `Reset` devuelven `zh3.ErrClosed`. Si `Session.Close` tiene éxito, ya no se pueden abrir flujos ni enviar datagramas a través de la sesión o del intercambio CONNECT asociado.
+
+## Comprobar la disponibilidad de forma asíncrona
+
+Hasta ahora, `handleHeaders` responde de inmediato a `GET /ready`. Para [comprobar primero la capacidad del servicio](agents/ready.md), devuelve el control al bucle de eventos mientras se realiza la comprobación. Así podrá seguir enviando lecturas.
+
+Si la comprobación se realiza en el mismo proceso, crea un [par de extremos](https://pkg.go.dev/code.hybscloud.com/sess) con `ep, checker := sess.New()`. El verificador envía el resultado por `checker` y el manejador lo recibe por `ep`. Mantén una sola comprobación pendiente por par.
+
+En la rama de `OnHeaders` que atiende `GET /ready`, [prepara la recepción](https://pkg.go.dev/code.hybscloud.com/takt) e intenta leer el resultado una vez. Si aún no ha llegado, `pending` conserva el [punto de reanudación](https://pkg.go.dev/code.hybscloud.com/kont).
+
+```go
+receive := kont.ExprPerform(sess.Recv[bool]{})
+_, pending := takt.Step(receive)
+available, next, err := sess.Advance(ep, pending)
+```
+
+- Si `err` es [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` es el mismo `pending` que pasaste a la llamada. Guárdalo junto con `x` y `ep` y sal del manejador sin llamar a `x.Headers`. Cuando `sess.Send[bool]` tenga éxito en `checker`, avisa al bucle de urex y vuelve a llamar allí a `sess.Advance(ep, pending)`.
+- Si `err` es `nil`, la recepción ha terminado. `available` contiene el resultado y `next` es `nil`.
+
+El cliente puede terminar de enviar la solicitud mientras la comprobación sigue pendiente. En el servidor, `OnEnd(x, nil)` indica que se ha recibido toda la solicitud. Todavía puedes enviar la respuesta. Si abandonas la comprobación, llama a `pending.Discard()` en el bucle de eventos y consume cualquier resultado tardío antes de reutilizar el par.
+
+Un resultado positivo puede llegar después de que el servicio haya dejado de aceptar trabajo. Actualiza el [estado de disponibilidad](https://pkg.go.dev/code.hybscloud.com/tempo) con `state = state.Step(event)` tanto al recibir el resultado como al dejar de aceptar trabajo. Define `state.Observe()` de modo que solo devuelva verdadero si la comprobación fue positiva y el servicio sigue aceptando trabajo.
 
 ## Enviar una respuesta mientras siga siendo válida
 
-Supón que el servicio deja de aceptar solicitudes después de que hayas puesto en cola las cabeceras con el estado `200`. Ya no puedes responder con `503`, pero aún puedes interrumpir el envío de los bytes restantes de `ready`. Usa `SendWhen` para comprobar la disponibilidad antes de cada intento de escritura.
+Cuando termine la comprobación, usa `state.Observe()` para elegir el código de estado antes de llamar a `x.Headers`.
 
-En la rama de `handleHeaders` que atiende `GET /ready`, crea `r := &reply{x: x}` y asigna `status, done = "200", r.sendReady`. Conserva `r` junto con la comprobación de disponibilidad de esta solicitud. Si el resultado pierde su validez, llama a `r.invalidate()` en el bucle de eventos de urex.
+- Si devuelve falso, envía `503` y pasa `finish` como callback para terminar la respuesta sin cuerpo.
+- Si devuelve verdadero, envía `200`. Crea `r := &reply{x: x}` y pasa `r.sendReady` a `x.Headers` en lugar de `sendReady`.
+
+Una vez que `zh3` acepta las cabeceras, el código de estado es definitivo. Para la respuesta `200`, `SendWhen` permite interrumpir el envío de los bytes restantes si el servicio deja de aceptar trabajo. Conserva `r` junto con la solicitud y llama a `r.invalidate()` en el bucle de eventos de urex si esto ocurre.
 
 ```go
 type reply struct {
@@ -263,11 +344,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-`r.sendReady` solo envía el cuerpo cuando la escritura de las cabeceras ha tenido éxito. Si `SendWhen` rechaza el envío, el ejemplo cancela el intercambio. Si devuelve `nil`, zh3 se encarga de los reintentos. Mantén `ready` sin cambios hasta que termine `r.done` o, si no hay callback, hasta que se cierre la conexión.
+`r.sendReady` solo envía el cuerpo cuando la escritura de las cabeceras ha tenido éxito. Si `SendWhen` rechaza el envío, el ejemplo cancela el intercambio. Si devuelve `nil`, `zh3` se encarga de los reintentos. Mantén `ready` sin cambios hasta que termine `r.done` o, si no hay callback, hasta que se cierre la conexión.
 
-La condición de [cove](https://pkg.go.dev/code.hybscloud.com/cove) consulta `r.stale` antes de cada intento. Mientras el envío esté pendiente, `Recheck` programa otra comprobación aunque no llegue ningún paquete.
+Antes de cada intento de escritura, `SendWhen` evalúa la [condición](https://pkg.go.dev/code.hybscloud.com/cove) `current`. En este ejemplo, `r.invalidate()` activa `r.stale` y llama a `Recheck` para programar otra evaluación aunque no llegue ningún paquete. Si `current` consulta `state.Observe()` directamente, llama a `Recheck` cuando cambie ese estado.
 
-Por ejemplo, QUIC acepta los dos bytes de la cabecera de la trama DATA, después acepta `re` y devuelve `(2, iox.ErrWouldBlock)` a zh3. Solo queda por escribir `ady`. El servidor recibe un único callback con el total de bytes del cuerpo aceptados localmente.
+Por ejemplo, supongamos que QUIC acepta los dos bytes de la cabecera de la trama DATA, luego acepta `re` y devuelve `(2, iox.ErrWouldBlock)` a `zh3`. Solo queda `ady`. El callback de resultado se ejecuta una vez y cuenta únicamente los bytes del cuerpo.
 
 | Siguiente evento | Callback de resultado | Acción del servidor |
 | --- | --- | --- |
@@ -275,7 +356,7 @@ Por ejemplo, QUIC acepta los dos bytes de la cabecera de la trama DATA, después
 | El resultado ya no es válido en el siguiente intento. | `r.done(x, 2, zh3.RequestCancelled)` | Registrar 2 y detener el envío. |
 | Vence primero el plazo fijado con `x.SetDeadline`. | `r.done(x, 2, context.DeadlineExceeded)` | Registrar 2 y detener el envío. |
 
-El cliente necesita el cuerpo completo. Si solo recibe `re` y luego se reinicia el flujo, el estado `200` por sí solo no basta para confirmar que el servicio esté disponible.
+El recuento mide el progreso local. El cliente de prueba comprueba el código de estado en `OnHeaders` y reúne los bytes del cuerpo en `OnData`. Solo indica que el servicio está disponible si `OnEnd` termina sin errores y el cuerpo completo es `ready`. Recibir un `200` seguido de `re` y un reinicio del flujo no basta.
 
 La [prueba de escritura condicional](lifetime_linux_test.go) detiene una escritura simulada después de `re` y luego la reanuda o revoca el permiso. La [prueba de progreso](internal/wire/progress_test.go) comprueba los recuentos de bytes de la trama y del cuerpo en cada punto de corte. Puedes ejecutar ambas sin abrir un socket.
 
@@ -283,11 +364,16 @@ La [prueba de escritura condicional](lifetime_linux_test.go) detiene una escritu
 GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
 
-Las pruebas usan [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) para contar bytes y [takt](https://pkg.go.dev/code.hybscloud.com/takt) para hacer avanzar una operación suspendida con [kont](https://pkg.go.dev/code.hybscloud.com/kont). Una operación de recepción independiente con [sess](https://pkg.go.dev/code.hybscloud.com/sess) muestra por qué el receptor puede seguir esperando aunque el envío haya tenido éxito. Consulta la [guía de respuestas condicionales](agents/ready.md).
+`TestGuardedReady` también comprueba que `sess.Advance` conserva la recepción pendiente mientras la cola está vacía. Esa misma operación se completa cuando el emisor envía un valor.
 
 ## Reintentar una operación bloqueada
 
-Si la propia llamada a `SendWhen` devuelve [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), aún hay un comando anterior pendiente. La llamada rechazada no conserva los datos ni programa un callback. Vuelve a enviar el cuerpo completo cuando el comando anterior termine con éxito. Las notificaciones de disponibilidad no reservan capacidad.
+El valor que devuelve `SendWhen` indica a quién le corresponde reintentar el envío.
+
+- Si devuelve `nil`, `zh3` se encarga de la escritura pendiente. Si la condición se sigue cumpliendo al reanudar la escritura, `zh3` solo envía `ady`.
+- Si devuelve `iox.ErrWouldBlock`, hay un comando anterior pendiente. La nueva llamada no conserva los datos ni programa un callback. Vuelve a enviar `ready` completo cuando el comando anterior termine con éxito.
+
+Cada operación tiene su propia señal para reintentarla. Una notificación no reserva capacidad.
 
 | Operación | Cuándo reintentar |
 | --- | --- |
@@ -302,23 +388,17 @@ Para iniciar una conexión saliente, pasa el objeto `Opening` a `b.Dial`. Si fal
 
 Cuando se pueden abrir tanto una solicitud como un flujo de WebTransport, `zh3` [notifica a quienes esperan por orden de registro](wake_linux_test.go). Si varias llamadas a `Session.Open` con el mismo valor de `uni` se bloquean, comparten una sola espera y conservan la posición inicial.
 
-Los campos y datos recibidos solo son válidos durante el callback. Copia lo que necesites conservar. En `OnData`, devuelve el número de bytes consumidos. Si devuelves menos de los recibidos, la entrega de datos en ese flujo se pausa hasta que llames a `Resume`.
+Los campos y datos recibidos solo son válidos durante el callback. Copia lo que necesites conservar. En `OnData`, devuelve el número de bytes consumidos. Si devuelves menos de los recibidos, se pausa la entrega de datos en ese flujo. Llama a `Resume` en el bucle de eventos cuando puedas aceptar más datos.
 
-## Sesiones de WebTransport
+## Atender a varios clientes
 
-En el ejemplo local, el cliente envía GET en `OnOpen`. Antes de enviar la solicitud CONNECT extendida, espera a que `OnSettings` confirme `Connect`, `Datagram` y `WebTransport`.
+En el ejemplo, el bucle de eventos se detiene al cerrarse la única conexión. Para atender a varios clientes, mantén activo el contexto de urex mientras se ejecute el servicio. Gestiona los fallos de apertura en `OnOpen` y libera los recursos de cada conexión en `OnClose` sin cancelar el contexto compartido.
 
-El ejemplo local configura un [manejador de WebTransport](webtransport/session.go) en cada extremo. El servidor comprueba la ruta `/session` y la cabecera `Origin` en `Allow`. A continuación, acepta CONNECT en `OnHeaders` con una respuesta `200` sin `Content-Type` ni `Content-Length`.
+Por ejemplo, `zh3.Options{Connections: 2, Streams: 2}` admite hasta dos conexiones en total, entre pendientes y establecidas. Para cada conexión, llama a `b.Prepare(cfg)` y pasa el nuevo objeto a `b.Accept(opening)`. Si la apertura falla, el espacio se libera al terminar `OnOpen`. Si la conexión se establece, se libera al terminar `OnClose`. Prepara una nueva conexión para el siguiente cliente.
 
-Si `Allow` no se ha configurado o devuelve `false`, `zh3` responde con `403` sin llamar a `OnHeaders` ni a `OnEnd` en el servidor. Si el servidor rechaza CONNECT en `OnHeaders`, sí recibe `OnEnd`. En ambos casos, el servidor descarta los datos de sesión recibidos por adelantado y el cliente puede leer el cuerpo de la respuesta HTTP en `OnData`.
+En cada conexión, `GET /ready` y CONNECT pueden agotar el cupo de dos solicitudes HTTP simultáneas. El servidor aún puede abrir hasta dos flujos de WebTransport si los límites QUIC del otro extremo lo permiten. Los flujos de solo envío y los bidireccionales comparten ese límite independiente.
 
-Una vez aceptada la solicitud CONNECT, usa la sesión que recibe `OnSession`. Llama a `Open(false)` para abrir un flujo bidireccional o a `Open(true)` para abrir uno de solo envío. Cada datagrama se intenta enviar una sola vez, sin garantía de entrega. Puedes reutilizar el búfer en cuanto retorne la llamada.
-
-`OnDatagram` puede pasar directamente los bytes recibidos a `s.Datagram` porque, si acepta el envío, copia los datos antes de retornar.
-
-En un flujo bidireccional, `Reset` termina el envío y `Stop` interrumpe la entrega de datos recibidos. Por ejemplo, si `Reset(31)` y `Stop(32)` tienen éxito, el callback del envío pendiente se ejecuta una sola vez con el número de bytes aceptados y `webtransport.ResetError(31)`. `OnEnd` recibe `webtransport.ResetError(32)`. Ambos resultados se conservan aunque la conexión se cierre antes de que se ejecuten los callbacks.
-
-Si `Reset` tiene éxito, los nuevos envíos y las llamadas posteriores a `Reset` devuelven `zh3.ErrClosed`. Si `Session.Close` tiene éxito, ya no se pueden abrir flujos ni enviar datagramas a través de la sesión o del intercambio CONNECT asociado.
+Para [cerrar una conexión de forma gradual](agents/connection.md#drain-before-closing), usa `Conn.GoAway` para limitar las nuevas solicitudes HTTP y `Session.Drain` para pedir al otro extremo que vaya finalizando la sesión. Llama a `Conn.Close` cuando termine el trabajo pendiente.
 
 ## Protocolos admitidos
 
