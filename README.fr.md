@@ -8,13 +8,23 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
+## Présentation
+
 `zh3` implémente HTTP/3 et WebTransport en Go pur pour les clients et serveurs Linux. Une même connexion QUIC peut transporter plusieurs requêtes HTTP simultanées et une session WebTransport.
 
-[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) assure le transport QUIC. Une seule boucle d’événements [urex](https://pkg.go.dev/code.hybscloud.com/urex) pilote la pile de protocoles, gère les entrées et sorties UDP via `io_uring` et exécute les fonctions de rappel de l’application.
+Un client peut par exemple envoyer `GET /ready` tout en ouvrant une session pour recevoir des mises à jour en temps réel. Il peut utiliser cette session dès l’appel à `OnSession`, même si la réponse HTTP est encore en cours de réception.
+
+[zqic](https://pkg.go.dev/code.hybscloud.com/zqic) assure le transport QUIC. Une seule boucle d’événements [urex](https://pkg.go.dev/code.hybscloud.com/urex) gère les entrées et sorties UDP via `io_uring` et exécute les fonctions de rappel de l’application. Limitez la durée de chaque rappel pour que les autres flux puissent avancer.
+
+## Installation
+
+Utilisez Go 1.27 ou une version ultérieure et Linux 6.18 ou une version ultérieure, avec `io_uring` activé. Sur arm64, la compilation par défaut nécessite FEAT_LSE2. Si le mode FIPS 140 de Go est activé, [`Binding.Prepare`](agents/connection.md) renvoie une erreur.
+
+Pour ajouter zh3 à votre propre module Go, exécutez `go get code.hybscloud.com/zh3`. Si vous avez déjà cloné le dépôt, vous pouvez passer directement à l’exemple suivant.
 
 ## Exécuter le client et le serveur ensemble
 
-L’[exemple en boucle locale](examples/loopback/main_linux.go) démarre le client et le serveur sur un même socket UDP et génère un certificat TLS temporaire. Exécutez-le depuis la racine du dépôt avec Go 1.27 ou une version ultérieure et Linux 6.18 ou une version ultérieure, avec `io_uring` activé.
+Exécutez l’[exemple en boucle locale](examples/loopback/main_linux.go) depuis la racine du dépôt. Il démarre le client et le serveur sur un même socket UDP et génère un certificat TLS temporaire.
 
 ```sh
 GOWORK=off go run ./examples/loopback
@@ -27,7 +37,7 @@ GET /ready 200 ready
 WebTransport session established
 ```
 
-La première ligne confirme le statut `200` et le contenu du corps de la réponse, `ready`. La seconde indique que `OnSession` a reçu la session. Les deux opérations partagent la même connexion QUIC et peuvent se terminer dans n’importe quel ordre.
+Le client vérifie le statut HTTP dans `OnHeaders` et rassemble les données du corps dans `OnData`. Lorsque `OnEnd` signale la fin de la réception sans erreur, le client vérifie que le corps vaut exactement `ready`. La session peut s’ouvrir avant ou après cette vérification.
 
 ## Démarrer un serveur WebTransport
 
@@ -53,7 +63,7 @@ Le serveur affiche son adresse UDP et attend une seule connexion. Il s’arrête
 Listening on 127.0.0.1:4433
 ```
 
-Configurez un client WebTransport pour qu’il fasse confiance au certificat. Connectez-vous à `127.0.0.1:4433` avec `loopback.test` comme nom de serveur TLS et ouvrez une session sur `/session` avec l’en-tête `Origin: https://loopback.test`. Par exemple, envoyez un datagramme contenant `ping`. Le serveur tente une seule fois de renvoyer chaque datagramme.
+Utilisez un client compatible avec le brouillon 17 de WebTransport et configurez-le pour qu’il fasse confiance au certificat. Connectez-vous à `127.0.0.1:4433` avec `loopback.test` comme nom de serveur TLS et ouvrez une session sur `/session` avec l’en-tête `Origin: https://loopback.test`. Par exemple, envoyez un datagramme contenant `ping`. Le serveur tente une seule fois de renvoyer chaque datagramme.
 
 ## Intégrer zh3 à urex
 
@@ -221,9 +231,9 @@ Pour WebTransport, `Allow` vérifie le chemin et l’origine avant que `OnHeader
 
 ## Envoyer une réponse tant qu’elle reste valide
 
-Supposons que le service devienne indisponible pendant que le serveur envoie `ready`. Il suffit de modifier `sendReady` pour interrompre l’envoi des octets restants. Le routage HTTP, le gestionnaire WebTransport et la boucle d’événements restent inchangés.
+Supposons que le service cesse d’accepter des requêtes après la mise en file d’attente des en-têtes de la réponse `200`. Vous ne pouvez plus répondre `503`, mais vous pouvez encore interrompre l’envoi des octets restants de `ready`. Utilisez `SendWhen` pour vérifier la disponibilité du service avant chaque tentative d’écriture.
 
-Définissez `reply` au niveau du paquet. Dans `sendReady`, créez `r := &reply{x: x}` et remplacez `x.Send(ready, finish)` par `r.send(ready)`. Conservez `r` avec le contrôle de disponibilité correspondant. Si le résultat perd sa validité, appelez `r.invalidate()` dans la boucle urex.
+Dans la branche de `handleHeaders` qui traite `GET /ready`, créez `r := &reply{x: x}` puis affectez `status, done = "200", r.sendReady`. Conservez `r` avec le contrôle de disponibilité de cette requête. Si le résultat perd sa validité, appelez `r.invalidate()` dans la boucle d’événements d’urex.
 
 ```go
 type reply struct {
@@ -233,9 +243,11 @@ type reply struct {
 	err      error
 }
 
-func (r *reply) send(body []byte) error {
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
 	current := func(zh3.Exchange) bool { return !r.stale }
-	return r.x.SendWhen(body, current, r.done)
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) invalidate() {
@@ -251,11 +263,11 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-Dès que `r.send(ready)` renvoie `nil`, `zh3` se charge des nouvelles tentatives. Conservez `ready` intact jusqu’au retour de `r.done`. Si vous passez `nil` comme fonction de rappel, conservez le tampon intact jusqu’à la fermeture de la connexion.
+`r.sendReady` ne soumet le corps qu’après l’écriture des en-têtes. Dans cet exemple, si `SendWhen` refuse l’envoi, le serveur annule l’échange. Si l’appel renvoie `nil`, zh3 se charge des nouvelles tentatives. Conservez `ready` intact jusqu’au retour de `r.done` ou, en l’absence de rappel, jusqu’à la fermeture de la connexion.
 
-`SendWhen` vérifie la condition [cove](https://pkg.go.dev/code.hybscloud.com/cove) avant chaque tentative. `Recheck` programme une nouvelle vérification dans la boucle d’événements même si aucun paquet n’arrive.
+La condition [cove](https://pkg.go.dev/code.hybscloud.com/cove) consulte `r.stale` avant chaque tentative. Tant que l’envoi est en cours, `Recheck` programme une nouvelle vérification même si aucun paquet n’arrive.
 
-Par exemple, supposons que QUIC accepte les deux octets de l’en-tête de la trame DATA et les deux premiers octets du corps, `re`. L’écriture du corps renvoie alors `(2, iox.ErrWouldBlock)` à `zh3`. Il ne reste que `ady` à écrire. La fonction de rappel du serveur reçoit une seule fois le nombre total d’octets du corps acceptés localement.
+Par exemple, QUIC accepte les deux octets de l’en-tête de la trame DATA, puis les deux octets `re` et renvoie `(2, iox.ErrWouldBlock)` à zh3. Il ne reste que `ady` à écrire. La fonction de rappel du serveur reçoit une seule fois le nombre total d’octets du corps acceptés localement.
 
 | Événement suivant | Appel de la fonction de rappel | Action du serveur |
 | --- | --- | --- |
@@ -263,13 +275,19 @@ Par exemple, supposons que QUIC accepte les deux octets de l’en-tête de la tr
 | Le résultat est périmé à la tentative suivante. | `r.done(x, 2, zh3.RequestCancelled)` | Enregistrer 2 et arrêter l’envoi. |
 | L’échéance fixée par `x.SetDeadline` arrive en premier. | `r.done(x, 2, context.DeadlineExceeded)` | Enregistrer 2 et arrêter l’envoi. |
 
-Le client vérifie la réception de son côté. Il rassemble le corps dans `OnData` et vérifie qu’il contient exactement `ready` quand `OnEnd` indique un succès.
+Le client a besoin du corps complet. Si le flux est réinitialisé après réception de `re` seulement, le statut `200` reçu auparavant ne suffit pas à confirmer la disponibilité du service.
 
-Le [test de progression](internal/wire/progress_test.go) utilise [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) pour vérifier le nombre d’octets de la trame et du corps à chaque point de coupure possible. Le [test d’envoi conditionnel](lifetime_linux_test.go) reprend ou abandonne une opération suspendue avec [kont](https://pkg.go.dev/code.hybscloud.com/kont) et montre avec [sess](https://pkg.go.dev/code.hybscloud.com/sess) pourquoi le destinataire peut encore être en attente après un envoi réussi.
+Le [test d’écriture conditionnelle](lifetime_linux_test.go) suspend une écriture simulée après `re`, puis la reprend ou révoque l’autorisation. Le [test de progression](internal/wire/progress_test.go) vérifie le nombre d’octets de la trame et du corps à chaque point de coupure. Vous pouvez exécuter ces deux tests sans ouvrir de socket.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+```
+
+Ces tests utilisent [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) pour compter les octets et [takt](https://pkg.go.dev/code.hybscloud.com/takt) pour faire avancer une opération suspendue avec [kont](https://pkg.go.dev/code.hybscloud.com/kont). Une opération de réception distincte avec [sess](https://pkg.go.dev/code.hybscloud.com/sess) montre pourquoi le destinataire peut encore être en attente après un envoi réussi. Consultez le [guide des réponses conditionnelles](agents/ready.md).
 
 ## Réessayer une opération bloquée
 
-Si l’appel à `r.send(ready)` lui-même renvoie [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), la nouvelle tentative reste à la charge de l’appelant. `zh3` ne conserve ni les données ni la fonction de rappel. Reprenez l’opération entière au moment indiqué ci-dessous. Une notification de disponibilité ne réserve aucune capacité.
+Si l’appel à `SendWhen` lui-même renvoie [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), une commande précédente est encore en cours. L’appel refusé ne conserve aucune donnée et ne déclenche aucun rappel. Réessayez d’envoyer le corps entier dès que la commande précédente aboutit. Une notification de disponibilité ne réserve aucune capacité.
 
 | Opération | Quand réessayer |
 | --- | --- |
@@ -278,6 +296,7 @@ Si l’appel à `r.send(ready)` lui-même renvoie [`iox.ErrWouldBlock`](https://
 | `Session.Open` | Dans `OnStreamAvailable`, avec la même valeur de `uni`. |
 | `Session.Drain`, `Session.Close` | Dans `OnControlReady` de la session. |
 | `Conn.GoAway`, `Exchange.SetPriority` | Dans `OnControlReady` de la connexion. |
+| `Exchange.Datagram`, `Session.Datagram` | Vous pouvez réutiliser le tampon immédiatement. Aucun rappel ne suivra. L’application décide s’il faut réessayer. |
 
 Pour ouvrir une connexion sortante, passez l’objet `Opening` à `b.Dial`. En cas d’échec de `b.Accept` ou de `b.Dial`, réutilisez le même objet `Opening` ou libérez-le avec `Opening.Close`.
 
@@ -287,7 +306,7 @@ Les champs et les données reçus ne sont valides que pendant le rappel. Copiez 
 
 ## Sessions WebTransport
 
-Dans l’exemple en boucle locale, le client envoie GET dans `OnOpen`. Avant d’envoyer la requête CONNECT étendue, il vérifie les paramètres du serveur dans `OnSettings`.
+Dans l’exemple en boucle locale, le client envoie GET dans `OnOpen`. Il attend que `OnSettings` confirme `Connect`, `Datagram` et `WebTransport` avant d’envoyer la requête CONNECT étendue.
 
 L’exemple configure un [gestionnaire WebTransport](webtransport/session.go) à chaque extrémité. Le serveur vérifie le chemin `/session` et l’en-tête `Origin` dans `Allow`, puis accepte CONNECT dans `OnHeaders` avec une réponse `200` sans `Content-Type` ni `Content-Length`.
 

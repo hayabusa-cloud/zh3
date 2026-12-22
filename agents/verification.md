@@ -36,6 +36,8 @@ GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestTargets|FieldSectio
 
 ### Guarded writes
 
+[`TestGuardedReady`](../lifetime_linux_test.go) uses a simulated writer to stop after the DATA header and `re`. [`TestProgress`](../internal/wire/progress_test.go) checks every split. On loopback, `TestDataProgress` checks the complete response at several buffer sizes and `TestLifetime` checks refusal, cancellation and expiry during larger transfers.
+
 ```sh
 GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Lifetime|DataProgress|Progress)$' . ./internal/wire
 ```
