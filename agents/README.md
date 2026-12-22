@@ -10,7 +10,7 @@ The same rules apply to `SendWhen`. For a [guarded response](ready.md), update t
 | Call returning `iox.ErrWouldBlock` | Next action |
 | --- | --- |
 | [`sess.Advance` during a local check](ready.md#wait-for-a-local-check) | Save the receive, endpoint and exchange. Return without calling `x.Headers`. Retry the same receive on the urex event loop after the checker signals a successful send. |
-| [`Binding.Accept` or `Dial`](connection.md) | Reuse the opening when capacity returns or close it. |
+| [`Binding.Accept` or `Dial`](connection.md#retry-a-blocked-opening) | No callback signals when capacity returns. Schedule a retry with the same opening on the urex event loop, or close it if you stop retrying. |
 | [`Conn.Request`](exchange.md) | [Check for a request slot](#wait-for-a-request-slot) with `WaitRequest`. |
 | [`Exchange.Headers`, `Send`, `SendWhen` or `Finish`](exchange.md#complete-one-direction) | Retry the full command when the previous callback reports success. |
 | [`Stream.Send` or `Finish`](webtransport.md) | Retry when the previous send’s callback reports success. |

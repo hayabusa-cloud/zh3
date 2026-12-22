@@ -394,7 +394,9 @@ On the receive side, fields and data are valid only during the callback. Copy an
 
 The example stops the event loop when its one connection closes. To serve several clients, keep the urex context alive for the lifetime of the service. Handle connection failures in `OnOpen` and release per-connection resources in `OnClose` without canceling the shared context.
 
-For example, `zh3.Options{Connections: 2, Streams: 2}` allows two pending or active connections in total. For each slot, call `b.Prepare(cfg)` and pass the new opening to `b.Accept(opening)`. The slot becomes available after `OnOpen` returns on failure or `OnClose` returns on an established connection. Prepare a fresh opening for the next client.
+For example, `zh3.Options{Connections: 2, Streams: 2}` allows up to two pending or active connections in total. For each new client, call `b.Prepare(cfg)` and pass the resulting opening to `b.Accept(opening)`.
+
+Even after `OnClose` returns, QUIC may still hold a slot while the connection closes or drains. If `b.Accept` returns `iox.ErrWouldBlock`, no callback will tell you when capacity returns. Keep `opening` and [schedule a delayed retry](agents/connection.md#retry-a-blocked-opening) on the urex event loop. If you stop retrying, call `opening.Close()`.
 
 On each connection, `GET /ready` and CONNECT can occupy both HTTP request slots. The server can still open up to two WebTransport streams, subject to the peer’s QUIC limits. Send-only and bidirectional streams share that separate limit.
 

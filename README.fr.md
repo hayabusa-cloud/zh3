@@ -394,7 +394,9 @@ Les champs et les données reçus ne sont valides que pendant le rappel. Copiez 
 
 Dans l’exemple, la boucle d’événements s’arrête à la fermeture de l’unique connexion. Pour servir plusieurs clients, gardez le contexte urex actif tant que le service fonctionne. Traitez les échecs d’ouverture dans `OnOpen` et libérez les ressources propres à chaque connexion dans `OnClose` sans annuler le contexte partagé.
 
-Par exemple, `zh3.Options{Connections: 2, Streams: 2}` autorise deux connexions au total, en attente ou établies. Pour chaque emplacement, appelez `b.Prepare(cfg)` et transmettez l’objet obtenu à `b.Accept(opening)`. En cas d’échec de l’ouverture, l’emplacement se libère au retour de `OnOpen`. Si la connexion a été établie, il se libère au retour de `OnClose`. Préparez une nouvelle ouverture pour le client suivant.
+Par exemple, `zh3.Options{Connections: 2, Streams: 2}` autorise au total deux connexions en attente ou établies. Pour chaque nouveau client, appelez `b.Prepare(cfg)` et passez l’objet obtenu à `b.Accept(opening)`.
+
+Même après le retour de `OnClose`, QUIC peut encore occuper un emplacement pendant la fermeture ou le drainage de la connexion. Si `b.Accept` renvoie `iox.ErrWouldBlock`, vous ne recevrez aucune notification lorsqu’un emplacement se libérera. Conservez `opening` et [programmez une nouvelle tentative](agents/connection.md#retry-a-blocked-opening) dans la boucle d’événements urex après un court délai. Si vous renoncez, appelez `opening.Close()`.
 
 Sur chaque connexion, `GET /ready` et CONNECT peuvent occuper les deux emplacements réservés aux requêtes HTTP. Le serveur peut encore ouvrir jusqu’à deux flux WebTransport si les limites QUIC du pair le permettent. Les flux réservés à l’envoi et les flux bidirectionnels se partagent ce quota distinct.
 

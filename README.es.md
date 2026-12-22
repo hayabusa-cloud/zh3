@@ -394,7 +394,9 @@ Los campos y datos recibidos solo son válidos durante el callback. Copia lo que
 
 En el ejemplo, el bucle de eventos se detiene al cerrarse la única conexión. Para atender a varios clientes, mantén activo el contexto de urex mientras se ejecute el servicio. Gestiona los fallos de apertura en `OnOpen` y libera los recursos de cada conexión en `OnClose` sin cancelar el contexto compartido.
 
-Por ejemplo, `zh3.Options{Connections: 2, Streams: 2}` admite hasta dos conexiones en total, entre pendientes y establecidas. Para cada conexión, llama a `b.Prepare(cfg)` y pasa el nuevo objeto a `b.Accept(opening)`. Si la apertura falla, el espacio se libera al terminar `OnOpen`. Si la conexión se establece, se libera al terminar `OnClose`. Prepara una nueva conexión para el siguiente cliente.
+Por ejemplo, `zh3.Options{Connections: 2, Streams: 2}` admite hasta dos conexiones en total, entre pendientes y establecidas. Para cada nuevo cliente, llama a `b.Prepare(cfg)` y pasa el objeto obtenido a `b.Accept(opening)`.
+
+Incluso después de que termine `OnClose`, QUIC puede mantener ocupado un espacio durante el cierre o el drenaje de la conexión. Si `b.Accept` devuelve `iox.ErrWouldBlock`, no recibirás un aviso cuando se libere un espacio. Conserva `opening` y [programa un nuevo intento](agents/connection.md#retry-a-blocked-opening) para más tarde en el bucle de eventos de urex. Si decides no volver a intentarlo, llama a `opening.Close()`.
 
 En cada conexión, `GET /ready` y CONNECT pueden agotar el cupo de dos solicitudes HTTP simultáneas. El servidor aún puede abrir hasta dos flujos de WebTransport si los límites QUIC del otro extremo lo permiten. Los flujos de solo envío y los bidireccionales comparten ese límite independiente.
 

@@ -394,7 +394,9 @@ GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wi
 
 示例中的唯一一条连接关闭时，事件循环也会停止。要同时服务多个客户端，请让 urex 上下文在服务运行期间始终有效。在 `OnOpen` 中处理连接建立失败的情况，在 `OnClose` 中释放该连接的资源，保留共享上下文。
 
-例如，设置 `zh3.Options{Connections: 2, Streams: 2}` 后，等待建立和已经建立的连接合计最多两条。为每个连接槽位调用 `b.Prepare(cfg)`，再将返回的对象传给 `b.Accept(opening)`。若建立失败，槽位在 `OnOpen` 返回后释放。若建立成功，槽位在 `OnClose` 返回后释放。接收下一个客户端时，需要重新准备连接。
+例如，设置 `zh3.Options{Connections: 2, Streams: 2}` 后，等待建立和已经建立的连接合计最多两条。为每个新客户端调用 `b.Prepare(cfg)`，再将返回的对象传给 `b.Accept(opening)`。
+
+即使 `OnClose` 已返回，QUIC 连接在关闭或排空期间仍可能占用一个槽位。如果 `b.Accept` 返回 `iox.ErrWouldBlock`，连接槽位空出时不会有回调通知。请保留同一个 `opening`，在 urex 事件循环中[安排延迟重试](agents/connection.md#retry-a-blocked-opening)。若放弃重试，请调用 `opening.Close()`。
 
 在同一条连接上，即使 `GET /ready` 和 CONNECT 占用了两个 HTTP 请求槽位，只要对端的 QUIC 限制允许，服务器仍可打开最多两条 WebTransport 流。单向发送流和双向流共用这份独立的配额。
 
