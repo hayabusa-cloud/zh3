@@ -1,27 +1,29 @@
 # Guard a response
 
-For [`GET /ready`](../README.md#send-a-response-while-it-is-still-valid), send `200` and `ready` if the service accepts work, or `503` otherwise. Decide the status before calling `x.Headers`. Once zh3 accepts the final headers, you can still cancel a stale response, but you cannot replace its status.
+For [`GET /ready`](../README.md#send-a-response-while-it-is-still-valid), choose `200` if the service accepts work or `503` otherwise. Once `x.Headers` accepts the final status, a change in readiness can stop the body but cannot replace the status.
 
 ## Wait for a local check
 
-Skip this step if the handler already knows the answer. For an in-process check, create `ep, checker := sess.New()` at setup. Allow one outstanding check per pair. The checker uses `sess.Send[bool]` to send its verdict and notifies the `urex` owner on success.
+Skip this step if the handler already knows the answer. For an [asynchronous check](../README.md#check-readiness-asynchronously), create `ep, checker := sess.New()` at setup. Give each endpoint one owner and allow one outstanding check per pair.
 
-1. In the initial `OnHeaders`, start the receive with `_, pending := takt.Step(kont.ExprPerform(sess.Recv[bool]{}))`. Keep the `*kont.Suspension[bool]` with this exchange.
-2. Try `ready, next, err := sess.Advance(ep, pending)`. On `iox.ErrWouldBlock`, keep the same suspension and return. Retry on the owner when notified.
-3. On success, `next` is nil and `ready` holds the verdict.
+1. In the initial `OnHeaders`, start the receive with `_, pending := takt.Step(kont.ExprPerform(sess.Recv[bool]{}))`.
+2. Try `ready, next, err := sess.Advance(ep, pending)`. On `iox.ErrWouldBlock`, `next` is the same `*kont.Suspension[bool]`. Save it with `ep` and `x`, then return without sending headers.
+3. After `sess.Send[bool]` succeeds on `checker`, notify the urex owner to retry the same receive. Success consumes the suspension, leaves `next == nil` and supplies the verdict in `ready`.
 
-If you abandon a pending check, call `pending.Discard()` on the owner. This ends only the local wait. If the exchange is still open and you haven’t queued final headers, send `503` with `x.Headers` and call `x.Finish(nil)` when the callback reports success. Alternatively, cancel the exchange with `x.Cancel()`. Consume any late verdict before reusing the pair.
+A successful server `OnEnd` can arrive while you wait. It completes the request body and leaves the response open.
 
-If the service can start draining during the check, use a `tempo.Residual` to track both events. Apply each event with `state = state.Step(event)`. Let `state.Observe()` return true only after a positive verdict and before draining starts. A positive verdict that arrives during drain still yields `503`.
+To abandon the check, discard the live suspension once with `pending.Discard()` on the owner. If the exchange is open and final headers are still undecided, send `503` and queue `x.Finish(nil)` on header success, or call `x.Cancel()`. Consume any late verdict before reusing the pair.
 
 ## Guard the body
 
-When the `200` headers succeed, call `x.SendWhen(body, current, done)` from the `x.Headers` callback. Define `current` as a pure `cove.Req[zh3.Exchange]` that reads `state.Observe()`. On a change, update the state on the owner and call `x.Recheck()` to run the check without another packet. Use `x.Send` if readiness cannot change.
+If the service can start draining during the check, track the verdict and drain event in a `tempo.Residual`. Apply each event with `state = state.Step(event)`. Let `state.Observe()` return true only after a positive verdict and before draining starts. A late positive verdict during drain still yields `503`.
 
-- If `SendWhen` returns `iox.ErrWouldBlock`, [retry the full send](README.md) when the pending command succeeds.
-- If it returns `nil`, zh3 owns retries. Keep `body` unchanged until `done` returns or, without a callback, until connection close.
+In the successful `x.Headers` callback, call `x.Finish(nil)` for `503` or `x.SendWhen(body, current, done)` for `200`. Use a pure `cove.Req[zh3.Exchange]` for `current` that reads `state.Observe()`. When the state changes, update it on the owner and call `x.Recheck()` to schedule another check without waiting for a packet. Use `x.Send` when readiness cannot change.
 
-For example, QUIC accepts the DATA header, then accepts `re` and returns `(2, iox.ErrWouldBlock)` to zh3. The original `SendWhen` already returned `nil`. Leave `ady` to zh3. The result counts only body bytes, even on error.
+- If `SendWhen` returns `iox.ErrWouldBlock`, [retry the entire body](README.md) after the preceding command succeeds.
+- If it returns `nil`, leave retries to zh3. Keep `body` unchanged until `done` returns or, without a callback, until connection close.
+
+Suppose `SendWhen` returned `nil`. QUIC accepts the two-byte DATA header, then returns `(2, iox.ErrWouldBlock)` to zh3 for `ready`. Of the four accepted bytes, only `re` counts toward the body. Leave `ady` to zh3.
 
 | Next event | Result | Caller action |
 | --- | --- | --- |

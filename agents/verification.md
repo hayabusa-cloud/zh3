@@ -1,34 +1,28 @@
-# Verify changes to zh3
+# Verify zh3 behavior
 
-Run from the zh3 module root with the [loopback prerequisites](../AGENTS.md#verify). For performance changes, follow the [benchmark guide](../benchmarks.md).
-
-## Full suite
-
-```sh
-export GOWORK=off
-go mod tidy -diff
-go vet ./...
-go test -count=1 -timeout=120s ./...
-go test -race -count=1 -timeout=120s ./...
-```
+Run the focused check for the [operation you use](../AGENTS.md#caller-guides) from the zh3 module root. The [simulated write and byte counts](../AGENTS.md#verify) work without sockets. The checks below use UDP loopback and `io_uring`.
 
 ## Focused tests
 
-Choose the command for the [caller contract](../AGENTS.md#caller-guides) you changed.
-
 ### Backpressure
 
+Check [request and stream waits](README.md). Withdrawing a pending request suppresses its callback. A send-only stream can become eligible while bidirectional credit is exhausted.
+
 ```sh
-GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestWakeOrder|StreamWakeOrder|SharedWakeOrder|AbortDuringRequestWake|CancelDuringStreamWake)$' .
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestWakeOrder|StreamWakeOrder|SharedWakeOrder|Lifetime|AbortDuringRequestWake|CancelDuringStreamWake)$' .
 ```
 
 ### Connection lifetime
 
+[Retry a refused opening](connection.md#retry-a-blocked-opening) with the same preparation. After an opening fails in `OnOpen`, no `OnClose` follows. For an established connection, commands and waits settle before `OnClose`.
+
 ```sh
-GOWORK=off go test -count=1 -timeout=120s -run '^Test(Opening|PreparationLimits|AbortOpening|DeadlineBeforePoll|GoAway|Shutdown)$' .
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(Opening|PreparationLimits|OwnerWake|AbortOpening|DeadlineBeforePoll|GoAway|CancelAtAdmission|Shutdown)$' .
 ```
 
 ### HTTP exchanges
+
+[Pause one response](exchange.md#receive-and-cancel). Its sibling finishes first and the resumed response delivers the complete body exactly once.
 
 ```sh
 GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestTargets|FieldSections|ResponseLength|Multiplex|LargeBody|PriorityOrder|DeadlineDuringHeaders)$' .
@@ -36,7 +30,7 @@ GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestTargets|FieldSectio
 
 ### Guarded writes
 
-[`TestGuardedReady`](../lifetime_linux_test.go) uses a simulated writer to stop after the DATA header and `re`. [`TestProgress`](../internal/wire/progress_test.go) checks every split. On loopback, `TestDataProgress` checks the complete response at several buffer sizes and `TestLifetime` checks refusal, cancellation and expiry during larger transfers.
+[`TestGuardedReady`](../lifetime_linux_test.go) simulates the pause after `re` and [`TestProgress`](../internal/wire/progress_test.go) checks every split. On loopback, `TestDataProgress` checks the complete response at several buffer sizes and `TestLifetime` checks [refusal, revocation and expiry](ready.md#guard-the-body) during larger transfers.
 
 ```sh
 GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Lifetime|DataProgress|Progress)$' . ./internal/wire
@@ -44,12 +38,28 @@ GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Lifetime|Data
 
 ### CONNECT tunnels
 
+A supported [DATAGRAM capsule](connect.md#tunnel-udp-or-ip) reaches `OnCapsule` with QUIC datagrams disabled. In [`TestRefusedConnect`](../connect_linux_test.go), the client can [finish sending](connect.md#handle-a-rejection) in `OnHeaders` and still read the full `403` body. If it delays `Finish` until after `OnEnd`, the only request slot stays occupied in the meantime.
+
 ```sh
 GOWORK=off go test -count=1 -timeout=120s -run '^Test(ConnectRequestLength|Tunnel|DatagramCapsule|ProxyConnectWithoutCapsuleHandler|RefusedConnect|CancelDuringDatagram)$' .
 ```
 
 ### WebTransport
 
+Check [session establishment and close](webtransport.md). A refused CONNECT never publishes a session. In `TestCloseAfterDrain`, the first `Close` blocks and the retry in `Handler.OnControlReady` succeeds.
+
 ```sh
-GOWORK=off go test -count=1 -timeout=120s -run '^Test(Session|Connect|CapsuleHandshake|OptionalProtocol|ConnectAfterFIN|SessionReservationAfterReset|DirectionResultsAtClose|CloseAfterDrain)$' .
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(Session|Connect|CapsuleHandshake|OptionalProtocol|StoppedConnect|ConnectAfterFIN|SessionReservationAfterReset|SessionReservationAfterStop|DirectionResultsAtClose|CloseOnAcceptance|CloseAfterDrain)$' .
+```
+
+## Full suite
+
+For changes to zh3 itself, run the full suite. For performance changes, follow the [benchmark guide](../benchmarks.md).
+
+```sh
+export GOWORK=off
+go mod tidy -diff
+go vet ./...
+go test -count=1 -timeout=120s ./...
+go test -race -count=1 -timeout=120s ./...
 ```

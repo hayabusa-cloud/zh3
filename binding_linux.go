@@ -90,8 +90,10 @@ func (b *Binding) BindFD(fd int32) error { return b.service.BindFD(fd) }
 // LocalAddr reports the socket address after BindFD.
 func (b *Binding) LocalAddr() netip.AddrPort { return b.service.LocalAddr() }
 
-// Dial admits a client opening. On refusal the preparation is reusable.
-// The returned handle can abort the opening before OnOpen.
+// Dial admits a client opening using [Binding.LocalAddr] as the source.
+// Bind the socket to a concrete IP in the peer's address family.
+// On success the returned handle can abort the opening before OnOpen.
+// On refusal the preparation is reusable.
 func (b *Binding) Dial(peer netip.AddrPort, p *Opening) (*Conn, error) {
 	return b.admit(p, false, peer)
 }
