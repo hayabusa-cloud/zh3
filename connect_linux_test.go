@@ -8,19 +8,21 @@ import (
 	"strings"
 	"testing"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zh3"
 	wt "code.hybscloud.com/zh3/webtransport"
 )
 
-// The same HTTP body can follow an unsuccessful extended CONNECT whether
-// or not the application installed a capsule reader for accepted tunnels.
+// A rejected tunnel carries an HTTP response. Its FIN ends only the
+// response direction, even when the client has read the whole body.
 func TestRefusedConnect(t *testing.T) {
-	for _, protocol := range []string{"chat", "webtransport-h3"} {
-		t.Run(protocol, func(t *testing.T) {
-			rt, b := host(t, zh3.Options{Connections: 2})
+	for _, protocol := range []string{"chat", "connect-udp", "connect-ip", "webtransport-h3"} {
+		run := func(t *testing.T, finishAtHeaders bool) {
+			rt, b := host(t, zh3.Options{Connections: 2, Streams: 1})
 			cfg := credentials(t)
 			request := append([]zh3.Field(nil), connect[:6]...)
 			request[4].Value = protocol
+			var client *zh3.Conn
 			var held zh3.Exchange
 			var body string
 			var offered, ended, serverEnds int
@@ -55,7 +57,9 @@ func TestRefusedConnect(t *testing.T) {
 					if field(f, ":status") != "403" {
 						t.Fatal(f)
 					}
-					check(t, x.Finish(nil))
+					if finishAtHeaders {
+						check(t, x.Finish(nil))
+					}
 				}, OnData: func(x zh3.Exchange, p []byte) int {
 					offered++
 					if offered == 1 {
@@ -78,7 +82,7 @@ func TestRefusedConnect(t *testing.T) {
 				if server {
 					_, err = b.Accept(p)
 				} else {
-					_, err = b.Dial(b.LocalAddr(), p)
+					client, err = b.Dial(b.LocalAddr(), p)
 				}
 				check(t, err)
 			}
@@ -86,11 +90,28 @@ func TestRefusedConnect(t *testing.T) {
 			pump(t, rt, func() bool { return offered == 1 })
 			held.Resume()
 			held.Resume()
+			if !finishAtHeaders {
+				pump(t, rt, func() bool { return ended != 0 })
+				if _, err := client.Request(get, nil); err != iox.ErrWouldBlock {
+					t.Fatalf("Request before CONNECT FIN = %v, want ErrWouldBlock", err)
+				}
+				var ready bool
+				if _, err := client.WaitRequest(func(err error) {
+					check(t, err)
+					ready = true
+				}); err != iox.ErrWouldBlock {
+					t.Fatalf("WaitRequest before CONNECT FIN = %v, want ErrWouldBlock", err)
+				}
+				check(t, held.Finish(nil))
+				pump(t, rt, func() bool { return ready })
+			}
 			pump(t, rt, func() bool { return ended != 0 && serverEnds != 0 })
 			if body != "denied" || ended != 1 || serverEnds != 1 {
 				t.Fatal(body, ended, serverEnds)
 			}
-		})
+		}
+		t.Run(protocol+"/finish-at-headers", func(t *testing.T) { run(t, true) })
+		t.Run(protocol+"/finish-after-end", func(t *testing.T) { run(t, false) })
 	}
 }
 
