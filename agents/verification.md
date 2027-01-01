@@ -6,7 +6,7 @@ Run the focused check for the [operation you use](../AGENTS.md#caller-guides) fr
 
 ### Loopback setup
 
-The [loopback tests](../examples/loopback/main_linux_test.go) check a busy UDP port and a failed client setup with a pending server opening. The example also checks the HTTP response and WebTransport session.
+The [loopback tests](../examples/loopback/main_linux_test.go) check command arguments, server timeout, a busy UDP port, certificate name mismatch and cleanup after setup fails. The client skips `103 Early Hints` and trailers, checks the final status and body, and reports resets on GET or a pending CONNECT. WebTransport checks cover missing settings, session refusal and datagram echo.
 
 ```sh
 GOWORK=off go test -count=1 -timeout=120s ./examples/loopback
