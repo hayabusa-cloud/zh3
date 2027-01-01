@@ -2,7 +2,7 @@
 
 1. Create a binding with `zh3.NewBinding`. [Apply `b.Middleware()`](../README.md#mount-zh3-on-urex) before `urex.NewRuntime`. If later setup fails, call `rt.Shutdown()`.
 2. Bind a UDP socket. For `Dial`, use a concrete local IP in the peer’s address family. `Dial` uses `b.LocalAddr()` and rejects a wildcard address. Pass the descriptor to `b.BindFD`. Success transfers ownership to the runtime. On failure, close it yourself.
-3. Configure TLS 1.3 with `NextProtos` empty or containing only `h3`. On the server, set `cfg.Server = true` and supply a [static ECDSA or Ed25519 certificate and key](https://github.com/hayabusa-cloud/zqic/blob/v0.1.2/transport.md#opening-a-connection) in `cfg.TLS.Certificates`. On the client, set `cfg.TLS.ServerName` and `cfg.TLS.RootCAs`.
+3. Configure TLS 1.3 with `NextProtos` empty or containing only `h3`. On the server, set `cfg.Server = true` and supply a [static ECDSA or Ed25519 certificate and key](https://github.com/hayabusa-cloud/zqic/blob/v0.1.3/transport.md#opening-a-connection) in `cfg.TLS.Certificates`. On the client, set `cfg.TLS.ServerName` and `cfg.TLS.RootCAs`.
 4. Call `p, err := b.Prepare(cfg)` for each connection. Check `err` before using `p`. Preparation fails in Go’s FIPS 140 mode.
 5. Call `b.Accept(p)` to arm one server opening or `b.Dial(peer, p)` to start a client connection. Success consumes `p` and returns a `*zh3.Conn` before the handshake completes. On refusal, reuse `p` or call `p.Close()`.
 6. Start the loop with `rt.Run(ctx)`. Handle opening failures in `OnOpen(c, err)` because no `OnClose` follows. On success the client can [issue requests](exchange.md). Wait for `OnSettings` before [Extended CONNECT](connect.md).

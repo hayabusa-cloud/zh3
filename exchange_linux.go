@@ -226,11 +226,13 @@ func (x Exchange) Headers(fields []Field, done Result) error {
 // encoded bytes and sends DATAGRAM capsules only on supporting protocols.
 func (x Exchange) Send(data []byte, done Result) error { return x.SendWhen(data, nil, done) }
 
-// SendWhen borrows data and reports progress like [Exchange.Send]. Before
-// each write attempt the owner checks allow. A nil allow permits the write.
-// A false result cancels the exchange and reports [RequestCancelled] with
-// the body bytes already accepted. Keep allow pure and call [Exchange.Recheck]
-// on the owner when its inputs change.
+// SendWhen borrows data like [Exchange.Send]. A nil return queues the send.
+// The owner checks allow before the first write and each retry. A nil allow
+// permits the write. If allow returns false, zh3 cancels the exchange and
+// reports [RequestCancelled] with the number of body bytes already accepted,
+// which is zero on the first attempt.
+//
+// Keep allow pure and call [Exchange.Recheck] on the owner when its inputs change.
 func (x Exchange) SendWhen(data []byte, allow cove.Req[Exchange], done Result) error {
 	if err := x.canSend(); err != nil {
 		return err

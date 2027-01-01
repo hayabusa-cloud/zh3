@@ -4,6 +4,14 @@ Run the focused check for the [operation you use](../AGENTS.md#caller-guides) fr
 
 ## Focused tests
 
+### Loopback setup
+
+The [loopback tests](../examples/loopback/main_linux_test.go) check a busy UDP port and a failed client setup with a pending server opening. The example also checks the HTTP response and WebTransport session.
+
+```sh
+GOWORK=off go test -count=1 -timeout=120s ./examples/loopback
+```
+
 ### Backpressure
 
 Check [request and stream waits](README.md). Withdrawing a pending request suppresses its callback. A send-only stream can become eligible while bidirectional credit is exhausted.
@@ -30,10 +38,16 @@ GOWORK=off go test -count=1 -timeout=120s -run '^Test(RequestTargets|FieldSectio
 
 ### Guarded writes
 
-[`TestGuardedReady`](../lifetime_linux_test.go) simulates the pause after `re` and [`TestProgress`](../internal/wire/progress_test.go) checks every split. On loopback, `TestDataProgress` checks the complete response at several buffer sizes and `TestLifetime` checks [refusal, revocation and expiry](ready.md#guard-the-body) during larger transfers.
+[`TestGuardedReady`](../lifetime_linux_test.go) retries a suspended Boolean receive and checks that a late positive verdict cannot undo a drain. For an approved response, it pauses a simulated write after `re` and checks completion and revocation. [`TestProgress`](../internal/wire/progress_test.go) checks every split.
+
+On loopback, `TestSendWhenFirstWrite` changes permission after queuing the body. The client receives either `ready` or a stream reset with no body.
+
+`TestRecheckWithoutCredit` withholds response credit so only `Recheck` can wake the blocked send. On revocation the sender reports two accepted body bytes exactly once. The peer sees a reset with a final size of zero.
+
+`TestDataProgress` checks several buffer sizes and `TestLifetime` checks [refusal, revocation and expiry](ready.md#guard-the-body) during larger transfers.
 
 ```sh
-GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Lifetime|DataProgress|Progress)$' . ./internal/wire
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|SendWhenFirstWrite|RecheckWithoutCredit|Lifetime|DataProgress|Progress)$' . ./internal/wire
 ```
 
 ### CONNECT tunnels

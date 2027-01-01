@@ -12,11 +12,11 @@ HTTP/3 y WebTransport en Go puro con `io_uring` en Linux.
 
 ## Descripción general
 
-`zh3` es una implementación en Go de HTTP/3 y WebTransport sobre QUIC. Cada conexión admite varias solicitudes HTTP simultáneas y una sesión de WebTransport.
+`zh3` es una biblioteca de Go para HTTP/3 y WebTransport. Una misma conexión QUIC admite varias solicitudes HTTP simultáneas y una sesión de WebTransport.
 
-Por ejemplo, un servicio de monitorización puede transmitir lecturas de temperatura por WebTransport mientras responde a `GET /ready` por HTTP/3. Ambos manejadores se ejecutan en el mismo bucle de eventos de [urex](https://pkg.go.dev/code.hybscloud.com/urex), que gestiona el transporte [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) y utiliza `io_uring` para la E/S UDP en Linux.
+Un único bucle de eventos de [urex](https://pkg.go.dev/code.hybscloud.com/urex) ejecuta los manejadores y gestiona el transporte [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) en Linux. Para la E/S UDP utiliza `io_uring`. Si QUIC solo acepta parte del cuerpo de una respuesta, `zh3` registra cuántos bytes ha aceptado y reanuda la escritura desde el primer byte pendiente.
 
-La comprobación de capacidad de `GET /ready` puede durar más que el intervalo entre dos lecturas. El manejador puede guardar el siguiente paso y devolver el control al bucle para que siga enviando lecturas. Cuando llega el resultado, la aplicación reanuda el procesamiento de la solicitud en el mismo bucle.
+Por ejemplo, un servicio de monitorización puede seguir enviando lecturas de temperatura por WebTransport mientras comprueba si tiene capacidad para aceptar más trabajo. El manejador de `GET /ready` inicia la comprobación y devuelve el control al bucle. Cuando llega el resultado, el servicio pone en cola la respuesta HTTP/3 en ese mismo bucle.
 
 ## Instalación
 
@@ -53,7 +53,7 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-Si ya tienes un certificado para `loopback.test`, basta con ejecutar `demo=$(mktemp -d)` para crear el directorio del ejemplo. En ambos comandos de arranque, usa las rutas de tus archivos en `-cert` y `-key`.
+Si ya tienes un certificado ECDSA o Ed25519 para `loopback.test`, basta con ejecutar `demo=$(mktemp -d)` para crear el directorio del ejemplo. En ambos comandos de arranque, usa las rutas de tus archivos en `-cert` y `-key`.
 
 Inicia el servidor en la misma terminal.
 
@@ -89,6 +89,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -102,7 +103,7 @@ import (
 	"code.hybscloud.com/zh3/webtransport"
 )
 
-func serve(ctx context.Context, cfg zh3.Config) error {
+func serve(ctx context.Context, cfg zh3.Config) (err error) {
 	b, err := zh3.NewBinding(zh3.Options{Connections: 1})
 	if err != nil {
 		return err
@@ -118,7 +119,11 @@ func serve(ctx context.Context, cfg zh3.Config) error {
 	if err != nil {
 		return err
 	}
-	defer rt.Shutdown()
+	defer func() {
+		if shutdownErr := rt.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
+	}()
 
 	socket, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack, Port: 4433})
 	if err != nil {
@@ -229,7 +234,7 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-El servidor cancela el contexto en `OnOpen` si falla la negociación, o en `OnClose` cuando se cierra una conexión ya establecida. Cuando `rt.Run(ctx)` devuelve el control, `defer rt.Shutdown()` libera los recursos del runtime.
+El servidor cancela el contexto en `OnOpen` si falla la negociación o en `OnClose` al cerrarse la conexión. Cuando termina el bucle, `rt.Run(ctx)` cierra el runtime. La llamada diferida a `rt.Shutdown()` también cubre los fallos de inicialización. Si el cierre devuelve `urex.ErrDrainTimeout`, [vuelve a intentarlo en la misma goroutine](agents/connection.md#drain-before-closing).
 
 Cada solicitud tiene su propio `zh3.Exchange`. Para `GET /ready`, `handleHeaders` pasa `sendReady` a `x.Headers`. Una vez escritas las cabeceras, `sendReady` llama a `x.Send` con el cuerpo y el siguiente callback, `finish`. Cuando QUIC acepta el cuerpo, `finish` pone FIN en la cola para marcar el final de la respuesta.
 
@@ -300,42 +305,67 @@ _, pending := takt.Step(receive)
 available, next, err := sess.Advance(ep, pending)
 ```
 
-- Si `err` es [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` es el mismo `pending` que pasaste a la llamada. Guárdalo junto con `x` y `ep` y sal del manejador sin llamar a `x.Headers`. Cuando `sess.Send[bool]` tenga éxito en `checker`, avisa al bucle de urex y vuelve a llamar allí a `sess.Advance(ep, pending)`.
+- Si `err` es [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` es el mismo `pending` que pasaste a la llamada. Guárdalo junto con `x` y `ep` y sal del manejador sin llamar a `x.Headers`. Vuelve a llamar a `sess.Advance(ep, pending)` en el bucle de urex. Cuando `sess.Send[bool]` tiene éxito en `checker`, el resultado queda disponible. [Programa el reintento](agents/ready.md#wait-for-a-local-check) por separado.
 - Si `err` es `nil`, la recepción ha terminado. `available` contiene el resultado y `next` es `nil`.
 
 El cliente puede terminar de enviar la solicitud mientras la comprobación sigue pendiente. En el servidor, `OnEnd(x, nil)` indica que se ha recibido toda la solicitud. Todavía puedes enviar la respuesta.
 
 Si abandonas la comprobación, llama a `pending.Discard()` en el bucle de eventos. Esto solo pone fin a la espera local. Si el intercambio sigue abierto y aún no has puesto en cola las cabeceras de la respuesta final, envía `503` con `finish` como callback de `x.Headers` o llama a `x.Cancel()`. Consume cualquier resultado tardío antes de reutilizar el par.
 
-Un resultado positivo puede llegar después de que el servicio haya dejado de aceptar trabajo. Actualiza el [estado de disponibilidad](https://pkg.go.dev/code.hybscloud.com/tempo) con `state = state.Step(event)` tanto al recibir el resultado como al dejar de aceptar trabajo. Define `state.Observe()` de modo que solo devuelva verdadero si la comprobación fue positiva y el servicio sigue aceptando trabajo.
+La comprobación puede dar un resultado positivo justo cuando el servicio deja de aceptar trabajo. Conserva el [estado de disponibilidad](https://pkg.go.dev/code.hybscloud.com/tempo) de cada solicitud para que un resultado tardío no vuelva a indicar que el servicio está disponible.
 
 ## Enviar una respuesta mientras siga siendo válida
 
-Cuando termine la comprobación, usa `state.Observe()` para elegir el código de estado antes de llamar a `x.Headers`.
+Crea `r := &reply{x: x}` antes de iniciar la comprobación. En el bucle de eventos de urex, llama a `r.checked(available)` cuando recibas el resultado. Llama a `r.invalidate()` cuando el servicio deje de aceptar trabajo, aunque la comprobación siga pendiente.
 
-- Si devuelve falso, envía `503` y pasa `finish` como callback para terminar la respuesta sin cuerpo.
-- Si devuelve verdadero, envía `200`. Crea `r := &reply{x: x}` y pasa `r.sendReady` a `x.Headers` en lugar de `sendReady`.
-
-Una vez que `zh3` acepta las cabeceras, el código de estado es definitivo. Para la respuesta `200`, `SendWhen` permite interrumpir el envío de los bytes restantes si el servicio deja de aceptar trabajo. Conserva `r` junto con la solicitud y llama a `r.invalidate()` en el bucle de eventos de urex si esto ocurre.
+Cada solicitud empieza en `checking`. Un resultado positivo permite enviar `200`. Si el resultado es negativo o el servicio deja de aceptar trabajo, la solicitud pasa a `unavailable` y permanece en ese estado. Si aún no se han entregado las cabeceras a `zh3`, el servidor responde con `503` sin cuerpo. Una vez que `zh3` acepta `200`, el código de estado es definitivo y `SendWhen` permite interrumpir el envío del resto del cuerpo.
 
 ```go
+type readiness uint8
+
+const (
+	checking readiness = iota
+	accepting
+	unavailable
+)
+
+func (s readiness) Step(available bool) readiness {
+	if s == unavailable || !available {
+		return unavailable
+	}
+	return accepting
+}
+
+func (s readiness) Observe() bool { return s == accepting }
+
 type reply struct {
 	x        zh3.Exchange
-	stale    bool
+	state    readiness
 	accepted int
 	err      error
 }
 
-func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
-	current := func(zh3.Exchange) bool { return !r.stale }
-	if err != nil || x.SendWhen(ready, current, r.done) != nil {
-		x.Cancel()
+func (r *reply) checked(available bool) {
+	r.state = r.state.Step(available)
+	status, done := "503", finish
+	if r.state.Observe() {
+		status, done = "200", r.sendReady
+	}
+	if err := r.x.Headers([]zh3.Field{{Name: ":status", Value: status}}, done); err != nil {
+		r.x.Cancel()
 	}
 }
 
 func (r *reply) invalidate() {
-	r.stale = true
+	r.state = r.state.Step(false)
 	r.x.Recheck()
+}
+
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
+	current := func(zh3.Exchange) bool { return r.state.Observe() }
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) done(x zh3.Exchange, n int, err error) {
@@ -346,9 +376,9 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-`r.sendReady` solo envía el cuerpo cuando la escritura de las cabeceras ha tenido éxito. Si `SendWhen` rechaza el envío, el ejemplo cancela el intercambio. Si devuelve `nil`, `zh3` se encarga de los reintentos. Mantén `ready` sin cambios hasta que termine `r.done` o, si no hay callback, hasta que se cierre la conexión.
+Una vez escritas las cabeceras de la respuesta `200`, `r.sendReady` solicita el envío del cuerpo. Si `SendWhen` rechaza el envío, el ejemplo cancela el intercambio. Si devuelve `nil`, el cuerpo queda en cola. Mantén `ready` sin cambios hasta que termine `r.done` o, si no hay callback, hasta que se cierre la conexión.
 
-Antes de cada intento de escritura, `SendWhen` evalúa la [condición](https://pkg.go.dev/code.hybscloud.com/cove) `current`. En este ejemplo, `r.invalidate()` activa `r.stale` y llama a `Recheck` para programar otra evaluación aunque no llegue ningún paquete. Si `current` consulta `state.Observe()` directamente, llama a `Recheck` cuando cambie ese estado.
+`zh3` evalúa la [condición](https://pkg.go.dev/code.hybscloud.com/cove) `current` antes de la primera escritura y de cada reintento. Si falla la primera comprobación, `zh3` cancela el intercambio y llama a `r.done(x, 0, zh3.RequestCancelled)`. `r.invalidate()` llama a `Recheck` para que una escritura pendiente pueda detectar el cambio sin esperar a que llegue un paquete.
 
 Por ejemplo, supongamos que QUIC acepta los dos bytes de la cabecera de la trama DATA, luego acepta `re` y devuelve `(2, iox.ErrWouldBlock)` a `zh3`. Solo queda `ady`. El callback de resultado se ejecuta una vez y cuenta únicamente los bytes del cuerpo.
 
@@ -360,19 +390,17 @@ Por ejemplo, supongamos que QUIC acepta los dos bytes de la cabecera de la trama
 
 El recuento mide el progreso local. El cliente de prueba comprueba el código de estado en `OnHeaders` y reúne los bytes del cuerpo en `OnData`. Solo indica que el servicio está disponible si `OnEnd` termina sin errores y el cuerpo completo es `ready`. Recibir un `200` seguido de `re` y un reinicio del flujo no basta.
 
-La [prueba de escritura condicional](lifetime_linux_test.go) detiene una escritura simulada después de `re` y luego la reanuda o revoca el permiso. La [prueba de progreso](internal/wire/progress_test.go) comprueba los recuentos de bytes de la trama y del cuerpo en cada punto de corte. Puedes ejecutar ambas sin abrir un socket.
+La [prueba de escritura condicional](lifetime_linux_test.go) comprueba que un resultado positivo tardío no restablece la disponibilidad. También simula una pausa después de `re` y comprueba tanto la finalización como la cancelación del envío. La [prueba de progreso](internal/wire/progress_test.go) comprueba los recuentos de bytes de la trama y del cuerpo en cada punto de corte. Puedes ejecutar ambas sin abrir un socket.
 
 ```sh
-GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
-
-`TestGuardedReady` también comprueba que `sess.Advance` conserva la recepción pendiente mientras la cola está vacía. Esa misma operación se completa cuando el emisor envía un valor.
 
 ## Reintentar una operación bloqueada
 
 El valor que devuelve `SendWhen` indica a quién le corresponde reintentar el envío.
 
-- Si devuelve `nil`, `zh3` se encarga de la escritura pendiente. Si la condición se sigue cumpliendo al reanudar la escritura, `zh3` solo envía `ady`.
+- Si devuelve `nil`, `zh3` se encarga de los reintentos. En el ejemplo anterior, una vez que QUIC ha aceptado `re`, solo queda enviar `ady` si la condición se sigue cumpliendo.
 - Si devuelve `iox.ErrWouldBlock`, hay un comando anterior pendiente. La nueva llamada no conserva los datos ni programa un callback. Vuelve a enviar `ready` completo cuando el comando anterior termine con éxito.
 
 Cada operación tiene su propia señal para reintentarla. Una notificación no reserva capacidad.

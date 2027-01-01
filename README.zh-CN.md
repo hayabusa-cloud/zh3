@@ -12,11 +12,11 @@
 
 ## 概述
 
-`zh3` 是一个用 Go 编写的协议栈，在 QUIC 上实现了 HTTP/3 和 WebTransport。每条连接可并发处理多个 HTTP 请求，并承载一个 WebTransport 会话。
+`zh3` 是一个用 Go 编写的 HTTP/3 和 WebTransport 库。同一条 QUIC 连接可并发处理多个 HTTP 请求，并承载一个 WebTransport 会话。
 
-例如，监控服务可以通过 WebTransport 持续发送温度读数，同时通过 HTTP/3 响应 `GET /ready`。这两项工作由同一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环调度。它还负责驱动 [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 传输层，在 Linux 上通过 `io_uring` 收发 UDP 数据报。
+在 Linux 上，同一个 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环运行处理函数，驱动 [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) 传输层，并通过 `io_uring` 收发 UDP 数据报。如果 QUIC 只接受了部分响应正文，`zh3` 会记录已接受的字节数，从第一个未发送的字节继续写入。
 
-如果 `GET /ready` 需要先检查服务能否接受新任务，检查耗时可能超过采样间隔。处理函数可以保存下一步操作并返回，让事件循环继续发送读数。结果到达后，应用在同一个事件循环中继续处理请求。
+例如，监控服务在检查能否接受新任务时，可以继续通过 WebTransport 发送温度读数。`GET /ready` 的处理函数发起检查后就把控制权交还给事件循环。检查结果到达后，服务在同一个事件循环中提交 HTTP/3 响应。
 
 ## 安装
 
@@ -53,7 +53,7 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-如果已有 `loopback.test` 的证书，只需运行 `demo=$(mktemp -d)` 创建示例目录，并在两条启动命令中将 `-cert` 和 `-key` 的值换成自己的文件路径。
+如果已有 `loopback.test` 的 ECDSA 或 Ed25519 证书，只需运行 `demo=$(mktemp -d)` 创建示例目录，并在两条启动命令中将 `-cert` 和 `-key` 的值换成自己的文件路径。
 
 在同一个终端会话中启动服务器。
 
@@ -89,6 +89,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -102,7 +103,7 @@ import (
 	"code.hybscloud.com/zh3/webtransport"
 )
 
-func serve(ctx context.Context, cfg zh3.Config) error {
+func serve(ctx context.Context, cfg zh3.Config) (err error) {
 	b, err := zh3.NewBinding(zh3.Options{Connections: 1})
 	if err != nil {
 		return err
@@ -118,7 +119,11 @@ func serve(ctx context.Context, cfg zh3.Config) error {
 	if err != nil {
 		return err
 	}
-	defer rt.Shutdown()
+	defer func() {
+		if shutdownErr := rt.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
+	}()
 
 	socket, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack, Port: 4433})
 	if err != nil {
@@ -229,7 +234,7 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-握手失败时，服务器在 `OnOpen` 中取消上下文。握手成功后，则在连接关闭时由 `OnClose` 取消上下文。`rt.Run(ctx)` 返回后，`defer rt.Shutdown()` 会释放运行时资源。
+握手失败时，服务器在 `OnOpen` 中取消上下文。连接建立后，则在连接关闭时由 `OnClose` 取消上下文。事件循环退出时，`rt.Run(ctx)` 会关闭运行时。通过 `defer` 调用 `rt.Shutdown()` 也能处理初始化失败的情况。如果关闭时返回 `urex.ErrDrainTimeout`，请[在同一个 goroutine 上重试](agents/connection.md#drain-before-closing)。
 
 每个请求都有独立的 `zh3.Exchange`。处理 `GET /ready` 时，`handleHeaders` 将 `sendReady` 作为回调传给 `x.Headers`。响应头写入成功后，`sendReady` 调用 `x.Send`，传入正文和下一个回调 `finish`。QUIC 接受全部正文后，`finish` 将 FIN 加入队列，标记响应结束。
 
@@ -300,42 +305,67 @@ _, pending := takt.Step(receive)
 available, next, err := sess.Advance(ep, pending)
 ```
 
-- 如果 `err` 为 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，`next` 就是原来的 `pending`。将它与 `x` 和 `ep` 一起保存，直接返回，暂不调用 `x.Headers`。通过 `checker` 执行 `sess.Send[bool]` 成功后，通知 urex 事件循环，在循环中重试 `sess.Advance(ep, pending)`。
+- 如果 `err` 为 [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock)，`next` 就是原来的 `pending`。将它与 `x` 和 `ep` 一起保存，直接返回，暂不调用 `x.Headers`。在 urex 事件循环中重试 `sess.Advance(ep, pending)`。`checker` 上的 `sess.Send[bool]` 成功后就可以读取结果，但仍需[单独安排重试](agents/ready.md#wait-for-a-local-check)。
 - 如果 `err` 为 `nil`，接收已完成。`available` 保存检查结果，`next` 为 `nil`。
 
 客户端可能在检查完成前就发完了请求。在服务器端，`OnEnd(x, nil)` 表示请求已接收完毕。此时仍可发送响应。
 
 若要放弃检查，请在事件循环中调用 `pending.Discard()`。这只会结束本地等待。如果 HTTP 交换仍在进行，且最终响应头尚未入队，请调用 `x.Headers` 发送 `503` 并将 `finish` 作为回调传入，或调用 `x.Cancel()` 取消这次交换。复用这对端点前，请先读走迟到的检查结果。
 
-即使检查通过，结果到达前服务也可能已停止接受新任务。收到检查结果或停止接受新任务时，都要执行 `state = state.Step(event)` 来更新[就绪状态](https://pkg.go.dev/code.hybscloud.com/tempo)。只有检查通过且服务仍接受新任务时，`state.Observe()` 才应返回真。
+容量检查通过时，服务可能刚好停止接受新任务。为每个请求保存[就绪状态](https://pkg.go.dev/code.hybscloud.com/tempo)，避免迟到的检查结果让服务再次显示为就绪。
 
 ## 仅在检查结果有效时发送响应
 
-检查完成后，在调用 `x.Headers` 之前，根据 `state.Observe()` 的结果选择状态码。
+开始检查前，先创建 `r := &reply{x: x}`。在 urex 事件循环中，成功接收结果后调用 `r.checked(available)`。服务停止接受新任务时，即使检查尚未完成，也要调用 `r.invalidate()`。
 
-- 若结果为假，发送 `503`，并传入回调 `finish`，直接结束响应，不发送正文。
-- 若结果为真，发送 `200`。创建 `r := &reply{x: x}`，将传给 `x.Headers` 的 `sendReady` 换成 `r.sendReady`。
-
-一旦 `zh3` 接受了响应头，状态码就无法更改。对于 `200` 响应，如果服务不再接受新任务，仍可用 `SendWhen` 停止发送剩余的字节。将 `r` 保存在请求状态中，并在服务不再就绪时通过 urex 事件循环调用 `r.invalidate()`。
+每个请求的初始状态都是 `checking`。检查通过后，服务器可以发送 `200`。如果检查未通过或服务停止接受新任务，该请求的状态就保持为 `unavailable`。如果尚未提交响应头，服务器会返回 `503`，不发送正文。一旦 `zh3` 接受了 `200`，状态码就无法更改，此时仍可通过 `SendWhen` 停止发送剩余的正文。
 
 ```go
+type readiness uint8
+
+const (
+	checking readiness = iota
+	accepting
+	unavailable
+)
+
+func (s readiness) Step(available bool) readiness {
+	if s == unavailable || !available {
+		return unavailable
+	}
+	return accepting
+}
+
+func (s readiness) Observe() bool { return s == accepting }
+
 type reply struct {
 	x        zh3.Exchange
-	stale    bool
+	state    readiness
 	accepted int
 	err      error
 }
 
-func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
-	current := func(zh3.Exchange) bool { return !r.stale }
-	if err != nil || x.SendWhen(ready, current, r.done) != nil {
-		x.Cancel()
+func (r *reply) checked(available bool) {
+	r.state = r.state.Step(available)
+	status, done := "503", finish
+	if r.state.Observe() {
+		status, done = "200", r.sendReady
+	}
+	if err := r.x.Headers([]zh3.Field{{Name: ":status", Value: status}}, done); err != nil {
+		r.x.Cancel()
 	}
 }
 
 func (r *reply) invalidate() {
-	r.stale = true
+	r.state = r.state.Step(false)
 	r.x.Recheck()
+}
+
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
+	current := func(zh3.Exchange) bool { return r.state.Observe() }
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) done(x zh3.Exchange, n int, err error) {
@@ -346,9 +376,9 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-响应头写入成功后，`r.sendReady` 才会提交正文。如果 `SendWhen` 拒绝本次发送，示例会取消该请求和响应。若返回 `nil`，则由 `zh3` 负责重试。请保持 `ready` 的内容不变，直到 `r.done` 返回。若未指定回调，则需保持到连接关闭。
+成功写入 `200` 响应头后，`r.sendReady` 会提交正文。如果 `SendWhen` 拒绝发送，示例会取消这次请求和响应。返回 `nil` 表示正文已排队。请保持 `ready` 的内容不变，直到 `r.done` 返回。若未指定回调，则需保持到连接关闭。
 
-每次尝试写入前，`SendWhen` 都会判断[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current` 是否成立。示例中的 `r.invalidate()` 会设置 `r.stale` 并调用 `Recheck`，即使没有新的数据包到达，也能安排下一次检查。如果 `current` 直接读取 `state.Observe()`，请在状态变化后调用 `Recheck`。
+`zh3` 会在首次写入和每次重试前检查[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current`。如果首次检查未通过，`zh3` 会取消这次请求和响应，并调用 `r.done(x, 0, zh3.RequestCancelled)`。`r.invalidate()` 会调用 `Recheck`，让待处理的写入无需等待新的数据包就能重新检查条件。
 
 例如，假设 QUIC 先接受了两字节的 DATA 帧头，再接受 `re`，随后向 `zh3` 返回 `(2, iox.ErrWouldBlock)`。此时只剩下 `ady`。结果回调只执行一次，报告的字节数仅包含正文。
 
@@ -360,19 +390,17 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 
 这个字节数反映的是本地发送进度。回环示例中的客户端在 `OnHeaders` 中检查状态码，在 `OnData` 中收集正文。只有 `OnEnd` 报告成功且完整正文为 `ready` 时，才能确认服务就绪。若收到 `200` 和 `re` 后流被重置，则不能得出这一结论。
 
-[条件发送测试](lifetime_linux_test.go)让模拟的写入器在接受 `re` 后暂停，随后恢复写入或撤销发送许可。[进度测试](internal/wire/progress_test.go)在每个可能的分割点核对帧和正文的字节数。以下两项测试都无需打开套接字。
+[条件发送测试](lifetime_linux_test.go)验证服务停止接受新任务后，迟到的检查结果无法使请求恢复就绪状态。它还模拟在接受 `re` 后暂停写入，分别验证继续发送和取消发送两种情况。[进度测试](internal/wire/progress_test.go)在每个可能的分割点核对帧和正文的字节数。以下两项测试都无需打开套接字。
 
 ```sh
-GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
-
-`TestGuardedReady` 还会检查队列为空时 `sess.Advance` 是否保留原来的接收操作。发送方提供数据后，同一个接收操作就能完成。
 
 ## 重试受阻的操作
 
 根据 `SendWhen` 的返回值，即可判断由谁负责重试。
 
-- 返回 `nil` 时，`zh3` 已经接管本次写入。恢复写入时，如果检查仍然通过，`zh3` 只发送剩余的 `ady`。
+- 返回 `nil` 时，由 `zh3` 负责重试。在上例中，QUIC 已接受 `re`，如果条件仍然成立，`zh3` 只需发送剩余的 `ady`。
 - 返回 `iox.ErrWouldBlock` 时，上一条命令尚未完成。本次调用不会保留输入，也不会触发回调。请等上一条命令成功后重试发送完整的 `ready`。
 
 每种操作都有相应的重试时机。收到通知并不意味着系统已预留容量。

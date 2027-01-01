@@ -353,9 +353,14 @@ func TestSessionReservationAfterStop(t *testing.T) {
 // Use a raw QUIC client to control the order of request, SETTINGS and reset.
 func associationPeer(t *testing.T, serverConfig zh3.Config, readable func(q.StreamReader)) (*urex.Runtime, *zh3.Conn, *q.ApplicationFlight) {
 	t.Helper()
+	return requestPeer(t, serverConfig, 0, 4096, readable)
+}
+
+func requestPeer(t *testing.T, serverConfig zh3.Config, sendBuffer int, responseCredit uint64, readable func(q.StreamReader)) (*urex.Runtime, *zh3.Conn, *q.ApplicationFlight) {
+	t.Helper()
 	peer, err := q.NewService(q.ServiceConfig{EndpointConfig: q.EndpointConfig{Capacity: 1, LocalCIDLength: 8}})
 	check(t, err)
-	rt, b := host(t, zh3.Options{Streams: 3}, peer.Middleware())
+	rt, b := host(t, zh3.Options{Streams: 3, SendBuffer: sendBuffer}, peer.Middleware())
 	bindUDP(t, peer.BindFD)
 	cfg := credentials(t)
 	serverConfig.Server, serverConfig.TLS = true, cfg
@@ -366,7 +371,7 @@ func associationPeer(t *testing.T, serverConfig zh3.Config, readable func(q.Stre
 
 	tp := q.DefaultTransportParams()
 	tp.InitialMaxStreamsUni, tp.InitialMaxData = 3, 65536
-	tp.InitialMaxStreamDataUni, tp.InitialMaxStreamDataBL = 4096, 4096
+	tp.InitialMaxStreamDataUni, tp.InitialMaxStreamDataBL = 4096, responseCredit
 	tp.MaxDatagramFrameSize, tp.ReliableResetEnabled = 2048, true
 	client, err := q.PrepareOpening(q.OpeningConfig{
 		Role: q.ClientRole, TLS: cfg, Params: &tp,

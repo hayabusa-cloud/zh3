@@ -12,11 +12,11 @@ Linux の `io_uring` を利用し、HTTP/3 と WebTransport を Go だけで実�
 
 ## 概要
 
-`zh3` は、QUIC 上で動作する HTTP/3 と WebTransport を Go で実装したパッケージです。1 本の接続で複数の HTTP リクエストと 1 つの WebTransport セッションを並行して処理できます。
+`zh3` は HTTP/3 と WebTransport のための Go ライブラリです。1 本の QUIC 接続で、複数の HTTP リクエストと 1 つの WebTransport セッションを並行して処理できます。
 
-たとえば監視サービスでは、WebTransport で温度の測定値を配信しながら、HTTP/3 で `GET /ready` に応答できます。どちらのハンドラーも [urex](https://pkg.go.dev/code.hybscloud.com/urex) の同じイベントループで動作します。このループがトランスポート層の [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) を駆動し、Linux の `io_uring` で UDP パケットを送受信します。
+Linux 上では、1 つの [urex](https://pkg.go.dev/code.hybscloud.com/urex) イベントループがハンドラーを実行し、トランスポート層の [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) を駆動します。UDP の送受信には `io_uring` を使います。QUIC がレスポンス本文の一部だけを受け付けた場合、`zh3` は受け付けたバイト数を記録し、未送信の先頭バイトから書き込みを再開します。
 
-`GET /ready` に応答する前に新しい処理を受け付けられるか確認すると、次の測定時刻までに結果が出ないことがあります。ハンドラーが次の処理を保存して制御を戻せば、イベントループは測定値の配信を続けられます。結果が届いたら、アプリケーションは同じループ上でリクエストの処理を再開します。
+たとえば監視サービスでは、新しい処理を受け付けられるか確認している間も、WebTransport で温度の測定値を配信し続けられます。`GET /ready` のハンドラーは確認を開始してイベントループに制御を戻します。結果が届くと、サービスは同じループ上で HTTP/3 レスポンスを送信キューに入れます。
 
 ## インストール
 
@@ -53,7 +53,7 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-`loopback.test` 用の証明書がすでにある場合は、`demo=$(mktemp -d)` だけを実行してサンプル用のディレクトリを作成します。サーバーを起動する 2 つのコマンドでは、`-cert` と `-key` に手元のファイルのパスを指定してください。
+`loopback.test` 用の ECDSA または Ed25519 証明書がすでにある場合は、`demo=$(mktemp -d)` だけを実行してサンプル用のディレクトリを作成します。サーバーを起動する 2 つのコマンドでは、`-cert` と `-key` に手元のファイルのパスを指定してください。
 
 同じシェルでサーバーを起動します。
 
@@ -89,6 +89,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -102,7 +103,7 @@ import (
 	"code.hybscloud.com/zh3/webtransport"
 )
 
-func serve(ctx context.Context, cfg zh3.Config) error {
+func serve(ctx context.Context, cfg zh3.Config) (err error) {
 	b, err := zh3.NewBinding(zh3.Options{Connections: 1})
 	if err != nil {
 		return err
@@ -118,7 +119,11 @@ func serve(ctx context.Context, cfg zh3.Config) error {
 	if err != nil {
 		return err
 	}
-	defer rt.Shutdown()
+	defer func() {
+		if shutdownErr := rt.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
+	}()
 
 	socket, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack, Port: 4433})
 	if err != nil {
@@ -229,7 +234,7 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-サーバーはハンドシェイクに失敗すると `OnOpen` でコンテキストをキャンセルします。接続が確立した場合は、接続が閉じたときに `OnClose` でキャンセルします。`rt.Run(ctx)` が戻ると、`defer rt.Shutdown()` で登録した処理がランタイムのリソースを解放します。
+サーバーはハンドシェイクに失敗すると `OnOpen` で、確立した接続が閉じると `OnClose` でコンテキストをキャンセルします。イベントループが終了すると、`rt.Run(ctx)` がランタイムを停止します。`defer` で `rt.Shutdown()` を登録しておくと、初期設定に失敗した場合にも停止処理が実行されます。停止時に `urex.ErrDrainTimeout` が返ったら、[同じゴルーチンで再試行してください](agents/connection.md#drain-before-closing)。
 
 リクエストごとに `zh3.Exchange` が 1 つあります。`GET /ready` の場合、`handleHeaders` は `sendReady` を `x.Headers` に渡します。ヘッダーの書き込みに成功すると、`sendReady` が本文と次のコールバック `finish` を引数に `x.Send` を呼び出します。QUIC が本文を受け付けると、`finish` が FIN をキューに入れてレスポンスの終わりを示します。
 
@@ -300,42 +305,67 @@ _, pending := takt.Step(receive)
 available, next, err := sess.Advance(ep, pending)
 ```
 
-- `err` が [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) なら、`next` は元の `pending` と同じ値です。この値を `x` と `ep` と一緒に保存し、`x.Headers` を呼ばずに戻ります。`checker` 側で `sess.Send[bool]` が成功したら、urex のイベントループに通知し、そのループ上で `sess.Advance(ep, pending)` を再試行します。
+- `err` が [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) なら、`next` は元の `pending` と同じ値です。この値を `x` と `ep` と一緒に保存し、`x.Headers` を呼ばずに戻ります。`sess.Advance(ep, pending)` は urex のイベントループ上で再試行します。`checker` 側で `sess.Send[bool]` が成功すると結果を受け取れるようになります。[再試行の予約](agents/ready.md#wait-for-a-local-check)は別途必要です。
 - `err` が `nil` なら受信は完了です。`available` に結果が入り、`next` は `nil` になります。
 
 チェックの途中でクライアントがリクエストの送信を終えることがあります。サーバー側の `OnEnd(x, nil)` はリクエストの受信完了を示し、その後でもレスポンスを送信できます。
 
 チェックを打ち切る場合は、イベントループ上で `pending.Discard()` を呼びます。これで終了するのはローカルでの待機だけです。HTTP のやり取りが続いていて、最終レスポンスのヘッダーをまだキューに入れていない場合は、`finish` をコールバックに指定して `x.Headers` で `503` を返すか、`x.Cancel()` を呼びます。遅れて届いた結果は、エンドポイントの組を再利用する前に受け取ってください。
 
-チェックに合格したという結果が届く前に、サービスが新規リクエストの受け付けを停止する場合があります。結果が届いたときと、受け付けを停止したときに、それぞれ `state = state.Step(event)` で[サービスの状態](https://pkg.go.dev/code.hybscloud.com/tempo)を更新します。チェックに合格し、引き続きリクエストを受け付けている場合に限り、`state.Observe()` が真を返すようにします。
+チェックに合格した直後に、サービスが新規リクエストの受け付けを停止することがあります。遅れて届いた結果で再び受付可能と判断しないように、リクエストごとに[サービスの状態](https://pkg.go.dev/code.hybscloud.com/tempo)を保持します。
 
 ## チェックの結果が有効な間だけレスポンスを送信する
 
-チェックが完了したら、`x.Headers` を呼ぶ前に `state.Observe()` の戻り値でステータスを決めます。
+チェックの開始前に `r := &reply{x: x}` を作成します。urex のイベントループ上で、結果の受信に成功したら `r.checked(available)` を呼びます。新規リクエストの受け付けを停止したら、チェックが終わっていなくても `r.invalidate()` を呼びます。
 
-- 偽なら `503` を返し、コールバックに `finish` を指定して本文なしでレスポンスを終了します。
-- 真なら `200` を返します。`r := &reply{x: x}` を作成し、`x.Headers` に渡す `sendReady` を `r.sendReady` に置き換えます。
-
-`zh3` がヘッダーを受け付けるとステータスは確定します。`200` のレスポンスを書き込む途中でサービスが新規リクエストの受け付けを停止した場合は、`SendWhen` で残りのバイトの送信を中止できます。リクエストごとに `r` を保持し、受け付けを停止した時点で urex のイベントループ上で `r.invalidate()` を呼び出します。
+各リクエストは `checking` から始まります。チェックに合格すると `200` を返せます。チェックが不合格になった場合や、サービスが新規リクエストの受け付けを停止した場合、そのリクエストの状態は `unavailable` に変わり、以降は変化しません。ヘッダーの送信を要求する前なら、本文なしで `503` を返します。`zh3` が `200` を受け付けた後はステータスが確定しますが、`SendWhen` で残りの本文の送信を中止できます。
 
 ```go
+type readiness uint8
+
+const (
+	checking readiness = iota
+	accepting
+	unavailable
+)
+
+func (s readiness) Step(available bool) readiness {
+	if s == unavailable || !available {
+		return unavailable
+	}
+	return accepting
+}
+
+func (s readiness) Observe() bool { return s == accepting }
+
 type reply struct {
 	x        zh3.Exchange
-	stale    bool
+	state    readiness
 	accepted int
 	err      error
 }
 
-func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
-	current := func(zh3.Exchange) bool { return !r.stale }
-	if err != nil || x.SendWhen(ready, current, r.done) != nil {
-		x.Cancel()
+func (r *reply) checked(available bool) {
+	r.state = r.state.Step(available)
+	status, done := "503", finish
+	if r.state.Observe() {
+		status, done = "200", r.sendReady
+	}
+	if err := r.x.Headers([]zh3.Field{{Name: ":status", Value: status}}, done); err != nil {
+		r.x.Cancel()
 	}
 }
 
 func (r *reply) invalidate() {
-	r.stale = true
+	r.state = r.state.Step(false)
 	r.x.Recheck()
+}
+
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
+	current := func(zh3.Exchange) bool { return r.state.Observe() }
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) done(x zh3.Exchange, n int, err error) {
@@ -346,9 +376,9 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-ヘッダーの書き込みに成功すると、`r.sendReady` が本文の送信を要求します。この例では `SendWhen` が送信を受け付けなかった場合、リクエストとレスポンスの両方をキャンセルします。`nil` が返ると、以降の再試行は `zh3` が引き受けます。`r.done` から戻るまで、コールバックを指定しない場合は接続が閉じるまで、`ready` を変更しないでください。
+`200` のレスポンスヘッダーの書き込みに成功すると、`r.sendReady` が本文の送信を要求します。この例では `SendWhen` が送信を受け付けなかった場合、リクエストとレスポンスの両方をキャンセルします。`nil` は本文が送信キューに入ったことを示します。`r.done` から戻るまで、コールバックを指定しない場合は接続が閉じるまで、`ready` を変更しないでください。
 
-`SendWhen` は書き込みを試みる前に毎回[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current` を評価します。この例では `r.invalidate()` が `r.stale` を設定して `Recheck` を呼び、パケットの到着を待たずに再評価を予約します。`current` で `state.Observe()` を直接参照する場合は、状態が変化した時点で `Recheck` を呼んでください。
+`zh3` は初回の書き込み前と再試行の前に毎回[条件](https://pkg.go.dev/code.hybscloud.com/cove) `current` を評価します。最初の評価で条件を満たさなければ、`zh3` はリクエストとレスポンスの両方をキャンセルし、`r.done(x, 0, zh3.RequestCancelled)` を呼びます。`r.invalidate()` が `Recheck` を呼ぶと、保留中の書き込みはパケットの到着を待たずに状態の変化を検出できます。
 
 たとえば、QUIC が 2 バイトの DATA フレームヘッダーに続いて `re` を受け付け、`zh3` に `(2, iox.ErrWouldBlock)` を返したとします。残りは `ady` だけです。結果を通知するコールバックは 1 回だけ呼び出され、バイト数には本文だけが含まれます。
 
@@ -360,19 +390,17 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 
 このバイト数は送信側での進捗を示します。ループバックのクライアントは `OnHeaders` でステータスを確認し、`OnData` で本文を集めます。`OnEnd` が正常終了を通知し、本文全体が `ready` と一致した場合にだけ、サービスがリクエストを受け付けられると判断します。`200` と `re` を受け取った後でストリームがリセットされた場合は、その判断はできません。
 
-[条件付き書き込みのテスト](lifetime_linux_test.go)では、模擬的な書き込みを `re` の直後で止め、その後に書き込みを再開する場合と許可を取り消す場合を試します。[進捗のテスト](internal/wire/progress_test.go)では、すべての分割位置でフレーム全体と本文のバイト数を照合します。どちらもソケットを開かずに実行できます。
+[条件付き書き込みのテスト](lifetime_linux_test.go)では、受け付けを停止した後にチェック合格の結果が届いても、受付可能な状態に戻らないことを確認します。また、`re` の直後で書き込みを一時停止し、送信を完了する場合と中止する場合を試します。[進捗のテスト](internal/wire/progress_test.go)では、すべての分割位置でフレーム全体と本文のバイト数を照合します。どちらもソケットを開かずに実行できます。
 
 ```sh
-GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
-
-`TestGuardedReady` は、キューが空の間は `sess.Advance` が保留中の受信操作を保持することも確認します。送信側から値が届くと、同じ受信操作が完了します。
 
 ## ブロックされた操作の再試行
 
 誰が再試行するかは `SendWhen` の戻り値で判断できます。
 
-- `nil` が返ったら、以降の書き込みは `zh3` が引き受けます。再開時にも条件を満たしていれば、`zh3` は残りの `ady` だけを送信します。
+- `nil` が返ったら、再試行は `zh3` が引き受けます。上の例では、QUIC が `re` を受け付けた後も条件を満たしていれば、残りの `ady` だけを送信します。
 - `iox.ErrWouldBlock` が返ったら、直前のコマンドがまだ完了していません。今回の呼び出しでは入力を保持せず、コールバックも呼び出しません。直前のコマンドが成功したら、`ready` 全体を再送信します。
 
 再試行のタイミングは操作によって異なります。通知を受けても空き容量は予約されません。
