@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"time"
@@ -28,27 +29,42 @@ import (
 )
 
 func main() {
-	cert := flag.String("cert", "", "TLS certificate file for server mode")
-	key := flag.String("key", "", "TLS private key file for server mode")
-	flag.Parse()
-	if flag.NArg() != 0 || (*cert == "") != (*key == "") {
-		flag.Usage()
-		os.Exit(2)
+	os.Exit(command(os.Args, os.Stderr))
+}
+
+func command(args []string, stderr io.Writer) int {
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	cert := flags.String("cert", "", "TLS certificate file for server mode")
+	key := flags.String("key", "", "TLS private key file for server mode")
+	if err := flags.Parse(args[1:]); err == flag.ErrHelp {
+		return 0
+	} else if err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 || (*cert == "") != (*key == "") {
+		flags.Usage()
+		return 2
 	}
 	var err error
 	if *cert == "" {
-		err = runLoopback()
+		var cfg *tls.Config
+		cfg, err = localTLS()
+		if err == nil {
+			err = runLoopback(serverConfig(cfg))
+		}
 	} else {
 		var pair tls.Certificate
 		pair, err = tls.LoadX509KeyPair(*cert, *key)
 		if err == nil {
-			err = runServer(pair)
+			err = runServer(pair, 4433, time.Minute)
 		}
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "loopback:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "loopback:", err)
+		return 1
 	}
+	return 0
 }
 
 // The optional local client shares the server's runtime and UDP socket.
@@ -127,8 +143,8 @@ func serverConfig(cfg *tls.Config) zh3.Config {
 	}
 }
 
-func runServer(cert tls.Certificate) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+func runServer(cert tls.Certificate, port uint16, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cfg := serverConfig(&tls.Config{Certificates: []tls.Certificate{cert}})
 	// Only a successful opening is followed by OnClose.
@@ -141,7 +157,7 @@ func runServer(cert tls.Certificate) error {
 	}
 	cfg.OnClose = func(*zh3.Conn, error) { cancel() }
 
-	switch err := run(ctx, 4433, cfg, nil); err {
+	switch err := run(ctx, port, cfg, nil); err {
 	case context.Canceled:
 		return openErr
 	case context.DeadlineExceeded:
@@ -151,11 +167,20 @@ func runServer(cert tls.Certificate) error {
 	}
 }
 
-func runLoopback() error {
-	cfg, err := localTLS()
-	if err != nil {
-		return err
+// Extended CONNECT waits for the server's permission.
+func requestSession(c *zh3.Conn, s zh3.Settings) error {
+	if !s.Connect || !s.WebTransport || !s.Datagram {
+		return errors.New("missing WebTransport settings")
 	}
+	_, err := c.Request([]zh3.Field{
+		{Name: ":method", Value: "CONNECT"}, {Name: ":protocol", Value: "webtransport-h3"},
+		{Name: ":scheme", Value: "https"}, {Name: ":authority", Value: "loopback.test"},
+		{Name: ":path", Value: "/session"}, {Name: "origin", Value: "https://loopback.test"},
+	}, nil)
+	return err
+}
+
+func runLoopback(server zh3.Config) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var clientErr error
@@ -171,7 +196,7 @@ func runLoopback() error {
 	var received, established bool
 	var body [5]byte
 	used := 0
-	client := zh3.Config{TLS: cfg,
+	client := zh3.Config{TLS: server.TLS,
 		OnOpen: func(c *zh3.Conn, err error) {
 			if err != nil {
 				fail(err)
@@ -184,17 +209,7 @@ func runLoopback() error {
 			fail(err)
 		},
 		OnSettings: func(c *zh3.Conn, s zh3.Settings) {
-			// Extended CONNECT waits for the server's permission.
-			if !s.Connect || !s.WebTransport || !s.Datagram {
-				fail(errors.New("missing WebTransport settings"))
-				return
-			}
-			_, err := c.Request([]zh3.Field{
-				{Name: ":method", Value: "CONNECT"}, {Name: ":protocol", Value: "webtransport-h3"},
-				{Name: ":scheme", Value: "https"}, {Name: ":authority", Value: "loopback.test"},
-				{Name: ":path", Value: "/session"}, {Name: "origin", Value: "https://loopback.test"},
-			}, nil)
-			fail(err)
+			fail(requestSession(c, s))
 		},
 		WebTransport: &webtransport.Handler{OnSession: func(s webtransport.Session) {
 			established = true
@@ -202,9 +217,19 @@ func runLoopback() error {
 				cancel()
 			}
 		}},
-		OnHeaders: func(_ zh3.Exchange, fields []zh3.Field, trailer bool) {
-			if !trailer && value(fields, ":status") != "200" {
-				fail(errors.New("unexpected status"))
+		OnHeaders: func(x zh3.Exchange, fields []zh3.Field, trailer bool) {
+			if trailer {
+				return
+			}
+			// zh3 validates the three digits. A 1xx response is provisional.
+			status := value(fields, ":status")
+			if status[0] == '1' {
+				return
+			}
+			if x == get && status != "200" {
+				fail(fmt.Errorf("GET returned %s", status))
+			} else if x != get && status[0] != '2' {
+				fail(fmt.Errorf("CONNECT returned %s", status))
 			}
 		},
 		OnData: func(x zh3.Exchange, p []byte) int {
@@ -221,6 +246,10 @@ func runLoopback() error {
 		},
 		OnEnd: func(x zh3.Exchange, err error) {
 			if x != get {
+				// A reset before OnSession ends the wait for CONNECT.
+				if !established {
+					fail(err)
+				}
 				return
 			}
 			if err != nil {
@@ -237,7 +266,7 @@ func runLoopback() error {
 			}
 		},
 	}
-	if err := run(ctx, 0, serverConfig(cfg), &client); err != nil && err != context.Canceled {
+	if err := run(ctx, 0, server, &client); err != nil && err != context.Canceled {
 		return err
 	}
 	if clientErr != nil {
