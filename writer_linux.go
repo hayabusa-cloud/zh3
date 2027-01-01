@@ -42,7 +42,7 @@ func (s *stream) send() {
 		s.cancel(Code(wt.Gone))
 		return
 	}
-	if !cove.Need(s.exchange(), t.allow) {
+	if t.allow != nil && !t.allow(s.exchange()) {
 		s.cancel(RequestCancelled)
 		return
 	}

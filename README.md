@@ -12,11 +12,11 @@ HTTP/3 and WebTransport in pure Go, backed by `io_uring` on Linux.
 
 ## Overview
 
-`zh3` implements HTTP/3 and WebTransport over QUIC in Go. Each connection supports concurrent HTTP requests and one WebTransport session.
+`zh3` is a Go library for HTTP/3 and WebTransport. A single QUIC connection can carry concurrent HTTP requests and one WebTransport session.
 
-For example, a monitoring service can stream temperature readings over WebTransport while answering `GET /ready` over HTTP/3. Both handlers run on the same [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop, which drives the [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) transport and uses `io_uring` for UDP I/O on Linux.
+One [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop runs the handlers and drives the [zqic](https://pkg.go.dev/code.hybscloud.com/zqic) transport. On Linux it uses `io_uring` for UDP I/O. If QUIC accepts only part of a response body, `zh3` tracks the accepted bytes and resumes at the first unsent byte.
 
-A capacity check for `GET /ready` might take longer than the interval between readings. The handler can save the next step and return, leaving the loop free to send another reading. When the result arrives, the application resumes the request on the same loop.
+For example, a monitoring service can keep streaming temperature readings over WebTransport while it checks whether it can accept new work. The `GET /ready` handler starts the check and returns. When the result arrives, the service queues the HTTP/3 response on the same loop.
 
 ## Installation
 
@@ -53,7 +53,7 @@ openssl req -x509 -newkey ed25519 -noenc -days 1 \
 printf '%s\n' "$demo/cert.pem"
 ```
 
-If you already have a certificate for `loopback.test`, run only `demo=$(mktemp -d)` to create the example directory and use your own paths for `-cert` and `-key` in both server commands.
+If you already have an ECDSA or Ed25519 certificate for `loopback.test`, run only `demo=$(mktemp -d)` to create the example directory and use your own paths for `-cert` and `-key` in both server commands.
 
 Start the server in the same shell.
 
@@ -89,6 +89,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -102,7 +103,7 @@ import (
 	"code.hybscloud.com/zh3/webtransport"
 )
 
-func serve(ctx context.Context, cfg zh3.Config) error {
+func serve(ctx context.Context, cfg zh3.Config) (err error) {
 	b, err := zh3.NewBinding(zh3.Options{Connections: 1})
 	if err != nil {
 		return err
@@ -118,7 +119,11 @@ func serve(ctx context.Context, cfg zh3.Config) error {
 	if err != nil {
 		return err
 	}
-	defer rt.Shutdown()
+	defer func() {
+		if shutdownErr := rt.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
+	}()
 
 	socket, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack, Port: 4433})
 	if err != nil {
@@ -229,7 +234,7 @@ GOWORK=off go run "$demo/main.go" -cert "$demo/cert.pem" -key "$demo/key.pem"
 
 </details>
 
-The server cancels its context in `OnOpen` if the handshake fails, or in `OnClose` when an established connection closes. After `rt.Run(ctx)` returns, `defer rt.Shutdown()` releases the runtime’s resources.
+The server cancels its context in `OnOpen` if the handshake fails or in `OnClose` when the connection closes. `rt.Run(ctx)` shuts down the runtime when the loop exits. The deferred `rt.Shutdown()` also covers setup failures. If shutdown returns `urex.ErrDrainTimeout`, [retry it on the same goroutine](agents/connection.md#drain-before-closing).
 
 Each request has its own `zh3.Exchange`. For `GET /ready`, `handleHeaders` passes `sendReady` to `x.Headers`. Once the headers are written, `sendReady` calls `x.Send` with the body and the next callback, `finish`. When QUIC accepts the body, `finish` queues FIN to mark the end of the response.
 
@@ -300,42 +305,67 @@ _, pending := takt.Step(receive)
 available, next, err := sess.Advance(ep, pending)
 ```
 
-- If `err` is [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` is the original `pending`. Save it with `x` and `ep`, then return without calling `x.Headers`. Once `sess.Send[bool]` succeeds on `checker`, notify the urex event loop and retry `sess.Advance(ep, pending)` there.
+- If `err` is [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock), `next` is the original `pending`. Save it with `x` and `ep`, then return without calling `x.Headers`. Retry `sess.Advance(ep, pending)` on the urex owner. A successful `sess.Send[bool]` on `checker` makes the result available. [Schedule the retry](agents/ready.md#wait-for-a-local-check) separately.
 - If `err` is `nil`, the receive is complete. `available` holds the result and `next` is `nil`.
 
 The client can finish sending the request while the check is pending. On the server, `OnEnd(x, nil)` signals that the request has arrived in full. You can still send the response.
 
 If you abandon the check, call `pending.Discard()` on the event loop. This ends only the local wait. If the exchange is still open and you haven’t queued final headers, send `503` with `finish` as the callback to `x.Headers` or call `x.Cancel()`. Consume any late result before reusing the pair.
 
-A positive result can arrive after the service starts draining. Update the [readiness state](https://pkg.go.dev/code.hybscloud.com/tempo) with `state = state.Step(event)` when the result arrives and when draining begins. Define `state.Observe()` to return true only if the check passed and the service still accepts work.
+A capacity check can succeed just as the service stops accepting work. Keep the [readiness state](https://pkg.go.dev/code.hybscloud.com/tempo) with the request so that a late result cannot undo a drain.
 
 ## Send a response while it is still valid
 
-When the check finishes, use `state.Observe()` to choose the status before calling `x.Headers`.
+Create `r := &reply{x: x}` before starting the check. On the urex event loop, call `r.checked(available)` once the receive succeeds. Call `r.invalidate()` when draining starts, even if the check is still pending.
 
-- If it returns false, send `503` and pass `finish` as the callback to end the response without a body.
-- If it returns true, send `200`. Create `r := &reply{x: x}` and pass `r.sendReady` to `x.Headers` in place of `sendReady`.
-
-Once `zh3` accepts the headers, the status is final. For the `200` response, `SendWhen` lets you stop sending the body if the service starts draining. Keep `r` with the request and call `r.invalidate()` on the urex event loop when draining begins.
+A request starts in `checking`. A positive verdict moves it to `accepting`. A negative verdict or a drain makes it `unavailable` for the rest of the request. If this happens before the server submits the headers, it sends `503` without a body. Once `zh3` accepts `200`, the status is final. `SendWhen` can still stop the remaining body.
 
 ```go
+type readiness uint8
+
+const (
+	checking readiness = iota
+	accepting
+	unavailable
+)
+
+func (s readiness) Step(available bool) readiness {
+	if s == unavailable || !available {
+		return unavailable
+	}
+	return accepting
+}
+
+func (s readiness) Observe() bool { return s == accepting }
+
 type reply struct {
 	x        zh3.Exchange
-	stale    bool
+	state    readiness
 	accepted int
 	err      error
 }
 
-func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
-	current := func(zh3.Exchange) bool { return !r.stale }
-	if err != nil || x.SendWhen(ready, current, r.done) != nil {
-		x.Cancel()
+func (r *reply) checked(available bool) {
+	r.state = r.state.Step(available)
+	status, done := "503", finish
+	if r.state.Observe() {
+		status, done = "200", r.sendReady
+	}
+	if err := r.x.Headers([]zh3.Field{{Name: ":status", Value: status}}, done); err != nil {
+		r.x.Cancel()
 	}
 }
 
 func (r *reply) invalidate() {
-	r.stale = true
+	r.state = r.state.Step(false)
 	r.x.Recheck()
+}
+
+func (r *reply) sendReady(x zh3.Exchange, _ int, err error) {
+	current := func(zh3.Exchange) bool { return r.state.Observe() }
+	if err != nil || x.SendWhen(ready, current, r.done) != nil {
+		x.Cancel()
+	}
 }
 
 func (r *reply) done(x zh3.Exchange, n int, err error) {
@@ -346,9 +376,9 @@ func (r *reply) done(x zh3.Exchange, n int, err error) {
 }
 ```
 
-After the headers succeed, `r.sendReady` submits the body. If `SendWhen` refuses the send, this example cancels the exchange. On a `nil` return, `zh3` handles retries. Keep `ready` unchanged until `r.done` returns or, without a callback, until the connection closes.
+After the `200` headers are written, `r.sendReady` submits the body. If `SendWhen` refuses it, this example cancels the exchange. A `nil` return queues the body. Keep `ready` unchanged until `r.done` returns or, without a callback, until the connection closes.
 
-Before each write attempt, `SendWhen` evaluates the [condition](https://pkg.go.dev/code.hybscloud.com/cove) `current`. Here, `r.invalidate()` sets `r.stale` and calls `Recheck` to schedule another evaluation even if no packet arrives. If `current` reads `state.Observe()` directly, call `Recheck` when that state changes.
+`zh3` evaluates the [condition](https://pkg.go.dev/code.hybscloud.com/cove) `current` before the first write and each retry. If the first check fails, `zh3` cancels the exchange and calls `r.done(x, 0, zh3.RequestCancelled)`. `r.invalidate()` calls `Recheck` so a pending write can detect the change without waiting for a packet.
 
 For example, suppose QUIC accepts the two-byte DATA frame header, then accepts `re` and returns `(2, iox.ErrWouldBlock)` to `zh3`. Only `ady` remains. The result callback runs once and counts only body bytes.
 
@@ -360,19 +390,17 @@ For example, suppose QUIC accepts the two-byte DATA frame header, then accepts `
 
 The count measures local progress. The loopback client checks the status in `OnHeaders` and collects the body in `OnData`. It reports readiness only after `OnEnd` succeeds and the complete body matches `ready`. Receiving `200` and `re` followed by a stream reset is insufficient.
 
-The [guarded write test](lifetime_linux_test.go) pauses a simulated writer after `re`, then resumes the write or revokes permission. The [progress test](internal/wire/progress_test.go) checks the frame and body counts at every split. Run both without opening a socket.
+The [guarded write test](lifetime_linux_test.go) checks that a late positive verdict cannot undo a drain. It also simulates a pause after `re` and checks both completion and cancellation. The [progress test](internal/wire/progress_test.go) checks the frame and body counts at every split. Run both without opening a socket.
 
 ```sh
-GOWORK=off go test -count=1 -run '^Test(GuardedReady|Progress)$' . ./internal/wire
+GOWORK=off go test -count=1 -timeout=120s -run '^Test(GuardedReady|Progress)$' . ./internal/wire
 ```
-
-`TestGuardedReady` also checks that `sess.Advance` preserves the pending receive while the queue is empty. The same receive completes once the sender supplies a value.
 
 ## Retry a blocked operation
 
 The return value of `SendWhen` tells you who retries.
 
-- On `nil`, `zh3` owns the pending write. If the check still passes when writing resumes, `zh3` sends only `ady`.
+- On `nil`, `zh3` handles retries. In the example above, once QUIC accepts `re`, only `ady` remains to send if the condition still holds.
 - On `iox.ErrWouldBlock`, a previous command is still pending. The new call retains no input and schedules no callback. Retry the entire `ready` payload when the previous command succeeds.
 
 Each operation has its own retry signal. A notification reserves no capacity.

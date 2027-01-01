@@ -14,19 +14,41 @@ import (
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/takt"
+	"code.hybscloud.com/tempo"
 	"code.hybscloud.com/zh3"
 	"code.hybscloud.com/zh3/internal/wire"
+	q "code.hybscloud.com/zqic"
 )
+
+// A negative verdict or the start of draining rules out this response.
+type readiness uint8
+
+const (
+	checking readiness = iota
+	accepting
+	unavailable
+)
+
+func (s readiness) Step(available bool) readiness {
+	if s == unavailable || !available {
+		return unavailable
+	}
+	return accepting
+}
+
+func (s readiness) Observe() bool { return s == accepting }
+
+var _ tempo.Residual[readiness, bool, bool] = checking
 
 type writeReady struct{ kont.Phantom[int] }
 type guarded struct {
 	cursor   wire.Cursor
 	accepted [7]byte
-	allowed  bool
+	state    readiness
 }
 
 func (g *guarded) Dispatch(kont.Operation) (kont.Resumed, error) {
-	if !cove.Need(g, func(v *guarded) bool { return v.allowed }) {
+	if !g.state.Observe() {
 		return nil, zh3.RequestCancelled
 	}
 	const plan = "\x00\x05ready"
@@ -40,37 +62,204 @@ func (g *guarded) Dispatch(kont.Operation) (kont.Resumed, error) {
 }
 
 func TestGuardedReady(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		available bool
+		drain     bool
+		wantReady bool
+	}{
+		{name: "no capacity"},
+		{name: "drain during check", available: true, drain: true},
+		{name: "ready", available: true, wantReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, checker := sess.New()
+			state := checking
+			_, pending := takt.Step(kont.ExprPerform(sess.Recv[bool]{}))
+			_, held, err := sess.Advance(ep, pending)
+			if err != iox.ErrWouldBlock || held != pending || state.Observe() {
+				t.Fatalf("pending check: state=%v, err=%v", state, err)
+			}
+			if tc.drain {
+				state = state.Step(false)
+			}
+			_, send := takt.Step(kont.ExprPerform(sess.Send[bool]{Value: tc.available}))
+			if _, next, err := sess.Advance(checker, send); err != nil || next != nil {
+				t.Fatalf("send verdict: next=%v, err=%v", next, err)
+			}
+			available, next, err := sess.Advance(ep, held)
+			if err != nil || next != nil || available != tc.available {
+				t.Fatalf("receive verdict: available=%v, next=%v, err=%v", available, next, err)
+			}
+			state = state.Step(available)
+			if got := state.Observe(); got != tc.wantReady {
+				t.Fatalf("ready=%v, want %v", got, tc.wantReady)
+			}
+			if tc.wantReady {
+				testReadyBody(t, state)
+			}
+		})
+	}
+}
+
+func testReadyBody(t *testing.T, state readiness) {
 	for _, revoke := range []bool{false, true} {
-		g := guarded{cursor: wire.Cursor{Header: 2}, allowed: true}
+		g := guarded{cursor: wire.Cursor{Header: 2}, state: state}
 		_, pending := takt.Step(kont.ExprPerform(writeReady{}))
 		_, same, err := takt.Advance(&g, pending)
 		if same != pending || err != iox.ErrWouldBlock || g.cursor.Observe() != 2 || string(g.accepted[:4]) != "\x00\x05re" {
-			t.Fatal(g, err)
+			t.Fatalf("first write: accepted=%q, body=%d, err=%v", g.accepted, g.cursor.Observe(), err)
 		}
-		g.allowed = !revoke
-		n, next, err := takt.Advance(&g, same)
 		if revoke {
-			if next != pending || err != zh3.RequestCancelled || g.cursor.Observe() != 2 {
-				t.Fatal(g, err)
+			g.state = g.state.Step(false)
+			before := g
+			_, next, err := takt.Advance(&g, same)
+			if next != pending || err != zh3.RequestCancelled || g != before {
+				t.Fatalf("revoked write: before=%v, after=%v, err=%v", before, g, err)
 			}
 			next.Discard()
 			continue
 		}
-		if next != nil || err != nil || n != 5 || string(g.accepted[4:]) != "ady" {
-			t.Fatal(g, err)
-		}
-		sender, receiver := sess.New()
-		_, recv := sess.Step(kont.ExprPerform(sess.Recv[string]{}))
-		_, held, e := sess.Advance(receiver, recv)
-		if e != iox.ErrWouldBlock || held != recv {
-			t.Fatal(e)
-		}
-		sess.ExecExpr(sender, kont.ExprPerform(sess.Send[string]{Value: string(g.accepted[2:])}))
-		value, more, e := sess.Advance(receiver, held)
-		if e != nil || more != nil || value != "ready" {
-			t.Fatal(value, e)
+		n, next, err := takt.Advance(&g, same)
+		if next != nil || err != nil || n != 5 || string(g.accepted[:]) != "\x00\x05ready" {
+			t.Fatalf("resumed write: accepted=%q, body=%d, err=%v", g.accepted, n, err)
 		}
 	}
+}
+
+func TestSendWhenFirstWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		allow            bool
+		body             string
+		sendErr, recvErr error
+	}{
+		{"grant", true, "ready", nil, nil},
+		{"revoke", false, "", zh3.RequestCancelled, q.StreamResetError{Code: uint64(zh3.RequestCancelled)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, b := host(t, zh3.Options{Connections: 2})
+			cfg := credentials(t)
+			var results int
+			send := func(x zh3.Exchange, _ int, err error) {
+				check(t, err)
+				allowed := !tc.allow
+				current := func(y zh3.Exchange) bool { return y == x && allowed }
+				check(t, x.SendWhen([]byte("ready"), current, func(x zh3.Exchange, n int, err error) {
+					results++
+					if n != len(tc.body) || err != tc.sendErr {
+						t.Errorf("send got (%d, %v), want (%d, %v)", n, err, len(tc.body), tc.sendErr)
+					}
+					if err == nil {
+						check(t, x.Finish(nil))
+					}
+				}))
+				// Permission changes after admission, before the owner can write DATA.
+				allowed = tc.allow
+				x.Recheck()
+			}
+			server, err := b.Prepare(zh3.Config{Server: true, TLS: cfg,
+				OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+					check(t, x.Headers(ok, send))
+				},
+			})
+			check(t, err)
+			_, err = b.Accept(server)
+			check(t, err)
+			var body []byte
+			var ended bool
+			client, err := b.Prepare(zh3.Config{TLS: cfg,
+				OnOpen: func(c *zh3.Conn, err error) {
+					check(t, err)
+					_, err = c.Request(get, finish)
+					check(t, err)
+				},
+				OnData: func(_ zh3.Exchange, p []byte) int {
+					body = append(body, p...)
+					return len(p)
+				},
+				OnEnd: func(_ zh3.Exchange, err error) {
+					if err != tc.recvErr || string(body) != tc.body {
+						t.Errorf("client got (%q, %v), want (%q, %v)", body, err, tc.body, tc.recvErr)
+					}
+					ended = true
+				},
+			})
+			check(t, err)
+			_, err = b.Dial(b.LocalAddr(), client)
+			check(t, err)
+			check(t, rt.Start(t.Context()))
+			pump(t, rt, func() bool { return ended })
+			if results != 1 {
+				t.Errorf("got %d send results, want one", results)
+			}
+		})
+	}
+}
+
+func TestRecheckWithoutCredit(t *testing.T) {
+	// The 16-byte writer holds 12 bytes of HEADERS, the DATA header and "re".
+	// With no response credit, no acknowledgment can wake the writer.
+	fields := []zh3.Field{ok[0], {Name: "x-pad", Value: ""}}
+	state := accepting
+	var pending zh3.Exchange
+	var reset bool
+	var results, accepted int
+	var cause error
+	send := func(x zh3.Exchange, _ int, err error) {
+		check(t, err)
+		pending = x
+		current := func(zh3.Exchange) bool { return state.Observe() }
+		check(t, x.SendWhen([]byte("ready"), current, func(_ zh3.Exchange, n int, err error) {
+			results++
+			accepted, cause = n, err
+		}))
+	}
+	rt, c, peer := requestPeer(t, zh3.Config{
+		OnHeaders: func(x zh3.Exchange, _ []zh3.Field, _ bool) {
+			check(t, x.Headers(fields, send))
+		},
+	}, 16, 0, func(r q.StreamReader) {
+		if r.ID() == 0 {
+			size, known := r.FinalSize()
+			_, _, err := r.Peek()
+			if !known || size != 0 || err != (q.StreamResetError{Code: uint64(zh3.RequestCancelled)}) {
+				t.Fatalf("response final size (%d, %t), reset %v", size, known, err)
+			}
+			reset = true
+		}
+	})
+	peerSettings(t, rt, c, peer)
+	st, err := peer.OpenStream()
+	check(t, err)
+	if !peer.SendStream(st.ID, 0, requestHeaders(t, get), true) {
+		t.Fatal("request refused")
+	}
+	pump(t, rt, func() bool { return pending != (zh3.Exchange{}) })
+
+	// Drain queued owner work on both sides of the permission change.
+	pollUntilIdle := func() {
+		t.Helper()
+		end := time.Now().Add(5 * time.Second)
+		for err := rt.Poll(); !iox.IsWouldBlock(err); err = rt.Poll() {
+			check(t, err)
+			if time.Now().After(end) {
+				t.Fatal("runtime did not become idle")
+			}
+		}
+	}
+	pollUntilIdle()
+	if results != 0 {
+		t.Fatal("send completed before revocation")
+	}
+	state = state.Step(false)
+	pending.Recheck()
+	pending.Recheck()
+	pollUntilIdle()
+	if results != 1 || accepted != 2 || cause != zh3.RequestCancelled {
+		t.Fatalf("got %d results (%d, %v), want one (2, %v)", results, accepted, cause, zh3.RequestCancelled)
+	}
+	pump(t, rt, func() bool { return reset })
 }
 
 func TestLifetime(t *testing.T) {

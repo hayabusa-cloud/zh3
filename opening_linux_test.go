@@ -51,7 +51,11 @@ func host(t testing.TB, opts zh3.Options, extra ...urex.Middleware) (*urex.Runti
 	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
 	rt, e := urex.NewRuntime(urex.Apply(b.Middleware()(urex.NoopHandler{}), extra...), o)
 	check(t, e)
-	t.Cleanup(func() { check(t, rt.Shutdown()) })
+	t.Cleanup(func() {
+		if err := rt.Shutdown(); err != nil {
+			t.Errorf("runtime shutdown: %v", err)
+		}
+	})
 	bindUDP(t, b.BindFD)
 	return rt, b
 }
@@ -60,8 +64,12 @@ func bindUDP(t testing.TB, bind func(int32) error) {
 	t.Helper()
 	fd, e := sock.NewNetUDPSocket(false)
 	check(t, e)
-	check(t, fd.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)))
-	check(t, bind(fd.FD().Raw()))
+	if e = fd.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)); e == nil {
+		e = bind(fd.FD().Raw())
+	}
+	if e != nil {
+		t.Fatal(errors.Join(e, fd.Close()))
+	}
 }
 
 func pump(t testing.TB, r *urex.Runtime, done func() bool) {

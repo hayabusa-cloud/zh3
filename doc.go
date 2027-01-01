@@ -15,8 +15,10 @@
 // register a wake. A wake reserves no stream. If [Exchange.Send] is busy,
 // retry from the pending command's [Result] after it succeeds.
 //
-// Once Send returns nil, the binding owns retries. Keep the input unchanged
-// through the result callback or, without one, until the connection closes.
+// Once [Exchange.Send] or [Exchange.SendWhen] returns nil, the binding owns
+// retries. SendWhen checks permission before the first write and each retry.
+// Keep the input unchanged through the result callback or, without one,
+// until the connection closes.
 // The result counts body bytes accepted locally, even on error. Peer receipt
 // and application acknowledgment are separate observations.
 //
